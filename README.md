@@ -143,7 +143,7 @@ WfieldStack.Projection.insert1(dict(**key, wfield_analysis_id=0,
 |---|---|---|
 | `wfield_analysis_id` | — | Integer key; increment to store multiple runs per dataset |
 | `backend` | `'wfield'` | Library that runs the analysis: `'wfield'` or `'cids'` |
-| `motion_correction` | `'ecc'` | Algorithm: `'2d'`, `'ecc'`, `'normcorr'`, `'none'` |
+| `motion_correction` | `'ecc'` | Algorithm: `'2d'`, `'ecc'`, `'normcorr'`, `'none'` (wfield); `'rigid_rotation'` (cids) |
 | `motion_conv_kernel` | `NULL` | Optional convolution kernel applied before motion correction |
 | `decomposition` | `'approx'` | SVD algorithm: `'approx'` (fast) or `'pmd'` |
 | `k` | `200` | Number of SVD components |
@@ -182,7 +182,7 @@ How cids uses the `WfieldParameters` fields:
 |---|---|
 | `k` | number of SVD components |
 | `functional_channel` | the functional channel; with 2 or more channels, the next one is the isosbestic |
-| `motion_correction` | `'none'`: no registration; any other value: cids' rigid registration with rotation |
+| `motion_correction` | `'rigid_rotation'`: cids' rigid registration with rotation (any value but `'none'` does the same); `'none'`: no registration |
 | `exclude_mask` | pixels set to 1 are left out of the SVD |
 | `mask_std_threshold` | threshold of cids' activity mask (`cids.widefield.activity_mask`); NULL: no activity mask |
 | `chunk_size` | frames read at a time |
@@ -241,6 +241,7 @@ and run it with the plugin sent to the remote:
 
 ```bash
 labdata run cids -a <SUBJECT> -s <SESSION> -t <REMOTE> --plugins pwfield -- --diameter 12
+labdata run cids -a <SUBJECT> -s <SESSION> -t <REMOTE> --plugins pwfield -- --structure bouton --diameter 4   # axonal boutons
 labdata run cids -a <SUBJECT> -s <SESSION> -t <REMOTE> --plugins pwfield -- --help   # the options
 ```
 
@@ -248,7 +249,8 @@ Each plane runs through `cids.run_cells` (registration, denoising, detection and
 
 | Option | |
 |---|---|
-| `--diameter` | Cell diameter in pixels; `-1` (default) measures it on the movie. Every size of cids follows from it and the frame rate |
+| `--structure` | `soma` (default) or `bouton`: axonal boutons, with the bouton defaults of cids (the boutons of an axon share a trace, so correlated components are not merged; no comb test of the footprints). Stored in the parameter set only for boutons |
+| `--diameter` | Cell diameter in pixels, or the diameter of a bouton with `--structure bouton`; `-1` (default) measures it on the movie, for somata only. Every size of cids follows from it and the frame rate |
 | `--tau` | Decay time of the indicator in seconds; by default fitted to the accepted cells |
 | `--channel`, `--reference-channel` | Functional channel, and the channel to register on |
 | `--registration-patch`, `--min-pnr`, `--min-corr` | The most used values of `cids.cell_parameters` |

@@ -27,7 +27,7 @@ class WfieldParameters(dj.Manual):
     wfield_analysis_id : int
     ---
     backend = 'wfield'           : enum('wfield','cids')                 # library that runs the analysis
-    motion_correction = 'ecc'    : enum('2d','ecc','normcorr','none')    # type of motion correction
+    motion_correction = 'ecc'    : enum('2d','ecc','normcorr','none','rigid_rotation')    # type of motion correction
     motion_conv_kernel = NULL    : blob                                  # convolution kernel for motion correction
     decomposition = 'approx'     : enum('approx','pmd')                  # type of decomposition algorithm
     k = 200                      : int                                   # number of components for decomposition
@@ -204,9 +204,10 @@ class WfieldStack(dj.Computed):
 
         From WfieldParameters: ``k``, ``functional_channel`` (the isosbestic
         is the next channel), ``chunk_size``, ``exclude_mask`` and
-        ``mask_std_threshold`` (cids' ``activity_mask`` threshold); every
-        ``motion_correction`` but ``'none'`` is cids' rigid registration with
-        rotation. ``decomposition``: ``'approx'`` is cids' SVD (``k``
+        ``mask_std_threshold`` (cids' ``activity_mask`` threshold).
+        ``motion_correction`` ``'rigid_rotation'`` is cids' rigid registration
+        with rotation (as is every other value but ``'none'``, which uses the
+        frames as they are); ``'rigid_rotation'`` is for cids only. ``decomposition``: ``'approx'`` is cids' SVD (``k``
         components); ``'pmd'`` its local low-rank denoising, re-compressed
         over the frame (``cids.widefield.recompress``) into one dense U.
         The hemodynamic correction is cids' regression by frequency band.

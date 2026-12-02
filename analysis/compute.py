@@ -96,7 +96,10 @@ class CidsCompute(Suite2pCompute):
     job has one (``device='auto'``: CUDA, then an Apple GPU, then the CPU),
     in the ``labdata-wfield`` container. Miniscope recordings run with the
     one-photon defaults of cids (``modality='1p'``), two-photon recordings
-    with the two-photon ones. A job submitted with ``--multisession``
+    with the two-photon ones. ``--structure bouton`` looks for axonal
+    boutons instead of somata (``structure='bouton'`` of cids: the boutons
+    of an axon are not merged, and the diameter, which has to be given, is
+    that of a bouton). A job submitted with ``--multisession``
     segments several sessions of a subject together, as ``CaimanCompute``
     does: the frames are concatenated in session order, one set of ROIs per
     plane is found on all of them, and the traces, projections and motion
@@ -121,15 +124,20 @@ class CidsCompute(Suite2pCompute):
 
     The parameters are stored in ``CellSegmentationParams`` (algorithm
     ``cids``): the cell diameter (-1: measured on the movie), the decay time
-    (None: fitted), the channels, and every value of
-    ``cids.cell_parameters`` that the job sets (``overrides``).
+    (None: fitted), the channels, what is segmented (``structure``, stored
+    only when it is not somata, so the soma parameter sets stored before it
+    still match), and every value of ``cids.cell_parameters`` that the job
+    sets (``overrides``).
     '''
     container = CONTAINER
     cuda = True
     name = 'cids'
     url = 'https://github.com/jcouto/cids'
     # stored in CellSegmentationParams only when they are set (not None)
-    optional_parameter_keys = ['reference_channel', 'overrides']
+    optional_parameter_keys = ['reference_channel', 'overrides', 'structure']
+    # what can be segmented (cids.STRUCTURES also has 'process' and 'spine', whose axon groups and shafts
+    # CellSegmentation has no place for)
+    structures = ('soma', 'bouton')
     # the multisession handling of CaimanCompute: the recordings of the job, checked to go together
     _recordings = CaimanCompute._recordings
 
@@ -174,6 +182,9 @@ class CidsCompute(Suite2pCompute):
   labdata run cids -a <SUBJECT> -s <SESSION> -t <REMOTE> --plugins pwfield -- --diameter 12 --tau 1.25 \\
       --channel 0 --reference-channel 1
 
+  # axonal boutons of about 4 pixels (the diameter of a bouton has to be given)
+  labdata run cids -a <SUBJECT> -s <SESSION> -t <REMOTE> --plugins pwfield -- --structure bouton --diameter 4
+
   # miniscope (the one-photon defaults of cids are used for miniscope recordings), fewer seeds
   labdata run cids -a <SUBJECT> -s <SESSION> -t <REMOTE> --plugins pwfield -- --diameter 15 --min-pnr 10
 
@@ -187,8 +198,12 @@ it one: add a "cids" entry with a GPU queue to the analysis_options of the remot
         parser.add_argument('-i', '--parameter-set', default=None, type=int,
                             help='use the stored parameter set with this number (the other parameters are ignored, '
                                  'except --roi)')
+        parser.add_argument('--structure', default='soma', choices=self.structures,
+                            help='what to segment: soma (cell bodies, default) or bouton (axonal boutons; the '
+                                 'boutons of an axon have the same trace and are not merged)')
         parser.add_argument('--diameter', default=-1.0, type=float,
-                            help='typical cell diameter in pixels; -1 measures it on the movie (default)')
+                            help='typical cell diameter in pixels, or the diameter of a bouton with --structure '
+                                 'bouton; -1 measures it on the movie (default; somata only)')
         parser.add_argument('--tau', default=None, type=float,
                             help='decay time of the indicator in seconds; by default fitted to the decays of the '
                                  'accepted cells')
@@ -218,6 +233,9 @@ it one: add a "cids" entry with a GPU queue to the analysis_options of the remot
             return
         if args.description is not None and len(args.description) > 256:
             parser.error(f'--description has {len(args.description)} characters; the limit is 256.')
+        if args.structure != 'soma' and not args.diameter > 0:
+            parser.error(f'--structure {args.structure} needs --diameter, the diameter of a {args.structure} in '
+                         f'pixels (cids measures it only for somata).')
         overrides = {}
         for item in args.values:
             name, sep, value = item.partition('=')
@@ -244,6 +262,7 @@ it one: add a "cids" entry with a GPU queue to the analysis_options of the remot
                                channel=args.channel,
                                reference_channel=args.reference_channel,
                                overrides=overrides or None,
+                               structure=None if args.structure == 'soma' else args.structure,
                                roi=args.roi,
                                description=args.description)
 
@@ -269,11 +288,18 @@ it one: add a "cids" entry with a GPU queue to the analysis_options of the remot
         from cids.io import load_arrays, load_sparse, load_attrs, has_arrays
         from cids.device import resolve
         from labdata.stacks import compute_projections
+        options = dict(params.get('overrides') or {})
+        if params.get('structure') is not None:   # not somata (passed only then: an older cids still runs somata)
+            import inspect
+            if 'structure' not in inspect.signature(run_cells).parameters:
+                raise ValueError(f'The cids of this container cannot segment {params["structure"]}s: rebuild the '
+                                 f'{self.container} container (cids a33d199 or later).')
+            options['structure'] = params['structure']
         device = resolve('auto')
         out = run_cells(movie, frame_rate, params.get('diameter', -1), modality=modality,
                         output=str(Path(folder)/f'plane{plane_num}.cids.zarr'),
                         channel=int(params.get('channel') or 0), reference_channel=params.get('reference_channel'),
-                        tau=params.get('tau'), device=device, **(params.get('overrides') or {}))
+                        tau=params.get('tau'), device=device, **options)
         footprints = load_sparse(out, 'footprints').tocsc()   # (pixels, components), pixels y * width + x
         C, dff, spikes, accepted = load_arrays(out, 'C', 'dff', 'spikes', 'accepted')
         shifts, centers_y, centers_x = load_arrays(out, 'shifts', 'centers_y', 'centers_x')
