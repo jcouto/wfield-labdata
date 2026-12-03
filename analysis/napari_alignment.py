@@ -527,7 +527,7 @@ class AtlasAligner:
             self.w_status.value = msg + '\n' + self.w_status.value
             self.viewer.status = msg
         except Exception as exc:                 # keep the window usable on a failed insert
-            self.w_status.value = f'Save failed: {exc}'
+            self.w_status.value = f'Not saved: {exc}'
 
 
 def align_atlas_napari(key, atlas_name=None, atlas_transform_id=None, images=None,
@@ -613,17 +613,46 @@ def align_atlas_napari(key, atlas_name=None, atlas_transform_id=None, images=Non
 
     def on_save(row, tid):
         full = dict(**wkey, atlas_name=atlas_name, atlas_transform_id=int(tid), **row)
-        WidefieldAtlasTransform.insert1(full, replace=True)
+        deleted = _save_replacing(WidefieldAtlasTransform, full)
         if on_saved is not None:
             on_saved(full)
-        return (f"Saved {row['transform_type']} transform {wkey['session_name']} / "
-                f"{wkey['dataset_name']} / {atlas_name} id {tid}.")
+        msg = (f"Saved {row['transform_type']} transform {wkey['session_name']} / "
+               f"{wkey['dataset_name']} / {atlas_name} id {tid}.")
+        if deleted:
+            msg += (' Deleted ' + ', '.join(f"{d['n']} {d['table']}" for d in deleted) +
+                    ' computed with the old transform: populate them again.')
+        return msg
 
     title = f"Atlas alignment — {wkey['subject_name']} {wkey['session_name']} {wkey['dataset_name']}"
     aligner = AtlasAligner(images, atlas, initial=initial, resolution=resolution, circle=circle,
                            on_save=on_save, atlas_transform_id=int(atlas_transform_id),
                            existing_ids=existing.keys(), title=title)
     return aligner.show(viewer=viewer, block=block)
+
+
+def _ask(question):
+    """Yes/No dialog."""
+    from qtpy.QtWidgets import QMessageBox
+    answer = QMessageBox.question(None, 'Atlas alignment', question)
+    return answer == QMessageBox.StandardButton.Yes
+
+
+def _save_replacing(table, row, ask=None):
+    """Save ``row`` with :func:`~.utils.replace_row`. If rows were computed from the
+    row it replaces, ask (``ask(question) -> bool``, default a dialog) before
+    deleting them; rows entered by hand block the save. Returns the deleted rows."""
+    from .utils import replace_row, DependentRowsError
+    try:
+        return replace_row(table, row)
+    except DependentRowsError as err:
+        if err.manual:
+            raise
+        question = (f'{err}.\n\nThey were computed with the old values and would be out of '
+                    f'date. Delete these {err.n_computed} rows and save? Populate them again '
+                    'afterwards (CellSegmentationAtlas: Populate in the Cell Atlas tab).')
+        if not (ask or _ask)(question):
+            raise
+        return replace_row(table, row, delete_computed=True)
 
 
 # ----------------------------------------------------------------------

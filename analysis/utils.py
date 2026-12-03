@@ -9,6 +9,9 @@ __all__ = [
     'transform_atlas_regions',
     'atlas_contours',
     'similarity_from_landmarks',
+    'replace_row',
+    'downstream_rows',
+    'DependentRowsError',
     'atlas_params_from_matrix',
     'similarity_matrix',
     'decompose_similarity',
@@ -685,3 +688,146 @@ def cids_widefield(movie, frame_rate, output, functional=0, k=200, register=True
             inside = np.ones(r2.shape, dtype=bool)
         explained_variance = float(np.nanmedian(r2[inside.astype(bool)]))
     return res, explained_variance
+
+
+# ----------------------------------------------------------------------
+# Re-saving a row that other rows depend on
+# ----------------------------------------------------------------------
+def _tier(table_name):
+    """DataJoint tier from the table name prefix (None for hidden tables)."""
+    for prefix, tier in (('~', None), ('__', 'computed'), ('_', 'imported'), ('#', 'lookup')):
+        if table_name.startswith(prefix):
+            return tier
+    return 'manual'
+
+
+def _class_name(table_name):
+    from datajoint.utils import to_camel_case
+    return '.'.join(to_camel_case(part) for part in table_name.lstrip('_#~').split('__'))
+
+
+def _downstream(query):
+    """{full table name: dict(table, full_name, tier, n, queries)} of the rows that
+    depend on ``query``; ``queries`` restrict the table to them (one per path)."""
+    found = {}
+
+    def walk(q, depth):
+        for child, props in q.children(as_objects=True, foreign_key_info=True):
+            tier = _tier(child.table_name)
+            if tier is None:
+                continue
+            amap = props['attr_map']                       # child attribute -> parent attribute
+            keys = q.proj(*[p for c, p in amap.items() if c == p],
+                          **{c: p for c, p in amap.items() if c != p})
+            sub = child & keys
+            n = len(sub)
+            if not n:
+                continue
+            name = child.full_table_name
+            entry = found.setdefault(name, dict(table=_class_name(child.table_name),
+                                                full_name=name, tier=tier, n=0, queries=[]))
+            entry['n'] = max(entry['n'], n)
+            entry['queries'].append(sub)
+            if depth < 32:
+                walk(sub, depth + 1)
+
+    walk(query, 0)
+    return found
+
+
+def downstream_rows(query):
+    """Rows of other tables that depend on the rows of ``query``, at any depth.
+
+    Follows the foreign keys DataJoint knows about, renamed ones included.
+
+    Parameters
+    ----------
+    query : DataJoint table, restricted (e.g. ``Table & key``)
+
+    Returns
+    -------
+    list of dict
+        ``table`` (class name), ``full_name``, ``tier`` ('manual', 'lookup',
+        'imported' or 'computed') and ``n`` (rows), one per table that has any.
+    """
+    return [{k: v for k, v in d.items() if k != 'queries'}
+            for d in _downstream(query).values()]
+
+
+class DependentRowsError(Exception):
+    """:func:`replace_row` did not save: other rows depend on the row it would replace.
+
+    ``dependents`` is :func:`downstream_rows` of that row; ``manual`` the ones
+    entered by hand (never deleted by :func:`replace_row`)."""
+
+    def __init__(self, table_name, key, dependents):
+        self.table = table_name
+        self.key = dict(key)
+        self.dependents = dependents
+        self.manual = [d for d in dependents if d['tier'] in ('manual', 'lookup')]
+        self.n_computed = sum(d['n'] for d in dependents if d not in self.manual)
+        super().__init__(self.describe())
+
+    def describe(self):
+        rows = ', '.join(f"{d['n']} {d['table']} row{'s' if d['n'] != 1 else ''} ({d['tier']})"
+                         for d in self.dependents)
+        return f'{rows} depend on this {self.table} row'
+
+
+def replace_row(table, row, delete_computed=False):
+    """Insert ``row``, replacing the row of ``table`` with the same primary key.
+
+    ``insert1(row, replace=True)`` fails when other rows reference the old row
+    (MySQL replaces by deleting first). Rows *computed* from the old row are out
+    of date once it changes: with ``delete_computed`` they are deleted with it,
+    in the same transaction as the insert, and can be populated again. Rows
+    entered by hand are never deleted.
+
+    Only the rows that reference the old row are deleted, deepest first and
+    without cascading: DataJoint's own cascade (0.14) deletes every row of a
+    table that references this one through a renamed foreign key, such as
+    ``CellSegmentationAtlas`` -> ``WidefieldAtlasTransform.proj(...)``.
+
+    Parameters
+    ----------
+    table : DataJoint table class or instance
+    row : dict
+        The full row (primary key included).
+    delete_computed : bool
+        Delete the computed / imported rows that depend on the old row.
+
+    Returns
+    -------
+    list of dict
+        The rows deleted (as :func:`downstream_rows`); empty if none.
+
+    Raises
+    ------
+    DependentRowsError
+        Rows depend on the old row and ``delete_computed`` is False, or some
+        of them are manual. Nothing is changed.
+    """
+    table = table() if isinstance(table, type) else table
+    key = {k: row[k] for k in table.primary_key}
+    old = table & key
+    if not len(old):
+        table.insert1(row)
+        return []
+    found = _downstream(old)
+    if not found:
+        table.insert1(row, replace=True)
+        return []
+    dependents = [{k: v for k, v in d.items() if k != 'queries'} for d in found.values()]
+    err = DependentRowsError(_class_name(table.table_name), key, dependents)
+    if err.manual or not delete_computed:
+        raise err
+    rank = {name: i for i, name in enumerate(table.descendants())}    # topological order
+    with table.connection.transaction:
+        # children before parents; delete_quick never cascades, and MySQL refuses
+        # if anything that references a row is left
+        for name in sorted(found, key=lambda n: rank.get(n, len(rank)), reverse=True):
+            for q in found[name]['queries']:
+                q.delete_quick()
+        old.delete_quick()
+        table.insert1(row)
+    return dependents

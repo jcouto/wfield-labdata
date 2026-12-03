@@ -3,7 +3,7 @@ import pandas as pd
 import streamlit as st
 
 from .common import (_altair_image, _to_base64,
-                     _tab_cache_factory, _refresh_button)
+                     _tab_cache_factory, _refresh_button, _save_button)
 from .image_canvas import display_rgb as _display_rgb, jpeg_url, image_url as _canvas_image_url
 
 # ---------------------------------------------------------------------------
@@ -406,24 +406,23 @@ def _atlas_manual_subtab(sel_key, atlas_name, transform_id, mean_proj, contours,
     if committed:
         p.update({k: committed[k] for k in p if committed.get(k) is not None})
 
-    if st.button('Save manual transform', type='primary', key=f'{base}_save'):
-        WidefieldAtlasTransform.insert1(dict(
-            **sel_key,
-            atlas_name=atlas_name,
-            atlas_transform_id=transform_id,
-            transform_type='manual',
-            reference_point=[float(p['rx']), float(p['ry'])],
-            resolution=float(p['res']),
-            rotation=float(p['rot']),
-            scale=float(p['scale']),
-            ratio=float(p['ratio']),
-            mirror=int(bool(p['mirror'])),
-        ), replace=True)
+    def manual_row():
+        return dict(**sel_key, atlas_name=atlas_name, atlas_transform_id=transform_id,
+                    transform_type='manual',
+                    reference_point=[float(p['rx']), float(p['ry'])],
+                    resolution=float(p['res']), rotation=float(p['rot']),
+                    scale=float(p['scale']), ratio=float(p['ratio']),
+                    mirror=int(bool(p['mirror'])))
+
+    def saved(row):
         get_existing_transforms.clear()
         st.success(f"Saved manual transform id={transform_id}: bregma ({p['rx']:.1f}, "
                    f"{p['ry']:.1f}) px, {p['res']:.5f} mm/px, rotation {p['rot']:.2f}°, "
                    f"scale {p['scale']:.3f}, ratio {p['ratio']:.3f}"
                    f"{', mirrored' if p['mirror'] else ''}.")
+
+    _save_button('Save manual transform', WidefieldAtlasTransform, manual_row,
+                 f'{base}_save', saved)
 
 
 def _atlas_landmarks_subtab(sel_key, atlas_name, transform_id, mean_proj, atlas_row,
@@ -477,24 +476,26 @@ def _atlas_landmarks_subtab(sel_key, atlas_name, transform_id, mean_proj, atlas_
     if n_pairs < 2:
         st.info('Add at least 2 complete pairs to save (3+ give an error estimate).')
         return
-    if st.button(f'Save landmark transform ({n_pairs} pairs)', type='primary',
-                 key=f'{base}_save'):
-        names = [f'lm{i}' for i in range(n_pairs)]
-        WidefieldAtlasTransform.insert1(dict(
-            **sel_key,
-            atlas_name=atlas_name,
-            atlas_transform_id=transform_id,
-            transform_type='landmarks',
-            landmarks=dict(x=arr[complete, 2].tolist(), y=arr[complete, 3].tolist(),
-                           name=names, color=['k'] * n_pairs),
-            landmarks_match=dict(x=arr[complete, 0].tolist(), y=arr[complete, 1].tolist(),
-                                 name=names, color=['k'] * n_pairs),
-        ), replace=True)
+    names = [f'lm{i}' for i in range(n_pairs)]
+
+    def landmarks_row():
+        return dict(**sel_key, atlas_name=atlas_name, atlas_transform_id=transform_id,
+                    transform_type='landmarks',
+                    landmarks=dict(x=arr[complete, 2].tolist(), y=arr[complete, 3].tolist(),
+                                   name=names, color=['k'] * n_pairs),
+                    landmarks_match=dict(x=arr[complete, 0].tolist(),
+                                         y=arr[complete, 1].tolist(),
+                                         name=names, color=['k'] * n_pairs))
+
+    def saved(row):
         get_existing_transforms.clear()
         M = similarity_from_landmarks(arr[complete, 2:], arr[complete, :2])
         err = np.linalg.norm(transform_coordinates(arr[complete, 2:], M) - arr[complete, :2], axis=1)
         st.success(f'Saved landmark transform id={transform_id} with {n_pairs} pairs '
                    f'(RMS {np.sqrt(np.mean(err ** 2)):.1f} px).')
+
+    _save_button(f'Save landmark transform ({n_pairs} pairs)', WidefieldAtlasTransform,
+                 landmarks_row, f'{base}_save', saved)
 
 
 def _render_registration_check(target, warped_source, mask=None):
@@ -631,13 +632,15 @@ def _atlas_infer_subtab(sel_key, atlas_name, transform_id, ref_image, contours,
                         width='content')
 
     bc1, bc2 = st.columns(2)
-    if bc1.button(f'Save as transform id {transform_id}', type='primary', key=f'at_i_{scope}_save'):
-        row = dict(row, atlas_transform_id=int(transform_id))
-        WidefieldAtlasTransform.insert1(row, replace=True)
+    def saved(_):
         get_existing_transforms.clear()
         get_subject_transforms.clear()
-        st.success(f'Saved inferred transform id={transform_id} for {session_name} / {dataset_name}.')
+        st.toast(f'Saved inferred transform id={transform_id} for {session_name} / {dataset_name}.')
         st.rerun(scope='fragment')
+
+    _save_button(f'Save as transform id {transform_id}', WidefieldAtlasTransform,
+                 lambda: dict(row, atlas_transform_id=int(transform_id)), f'at_i_{scope}_save',
+                 saved, where=bc1)
     if bc2.button('Edit in Manual', key=f'at_i_{scope}_edit',
                   help='Load the inferred parameters into the Manual sliders to adjust them'):
         _set_manual_params(scope, rx=float(rp[0]), ry=float(rp[1]), rot=float(row['rotation']),

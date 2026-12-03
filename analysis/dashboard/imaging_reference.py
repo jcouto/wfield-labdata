@@ -4,7 +4,7 @@ import streamlit as st
 
 from . import image_canvas
 from .common import (_normalize_image, _to_base64, _altair_image,
-                     _tab_cache_factory, _refresh_button)
+                     _tab_cache_factory, _refresh_button, _save_button)
 
 
 @st.fragment
@@ -147,22 +147,17 @@ def _imaging_reference_tab(schema, WfieldParameters, WfieldStack):
                               title='Reference image (stored as uint16)', width=cw0),
                 width='content')
 
-            if st.button('Save as ImagingReference', type='primary', key='ir_save'):
-                try:
-                    ImagingReference.insert1(dict(
-                        subject_name=subject_name,
-                        ref_num=int(ref_num),
-                        ref_session=rsess,
-                        ref_dataset=rdset,
-                        ref_image=raw_ref.astype(np.uint16),
-                    ), replace=True)
-                    get_imaging_refs.clear()
-                    get_stored_ref_image.clear()
-                    st.success(f'Saved ImagingReference ref_num={ref_num} '
-                               f'({rsess} / {rdset})')
-                    st.rerun()
-                except Exception as exc:
-                    st.error(str(exc))
+            def saved_ref(_):
+                get_imaging_refs.clear()
+                get_stored_ref_image.clear()
+                st.toast(f'Saved ImagingReference ref_num={ref_num} ({rsess} / {rdset})')
+                st.rerun()
+
+            _save_button('Save as ImagingReference', ImagingReference,
+                         lambda: dict(subject_name=subject_name, ref_num=int(ref_num),
+                                      ref_session=rsess, ref_dataset=rdset,
+                                      ref_image=raw_ref.astype(np.uint16)),
+                         'ir_save', saved_ref)
 
 
     st.divider()
@@ -473,25 +468,20 @@ def _imaging_reference_tab(schema, WfieldParameters, WfieldStack):
     if committed:
         p.update({k: committed[k] for k in p if committed.get(k) is not None})
 
-    if st.button('Save TwoPhotonReferenceAlignment', type='primary', key='ir_2p_save'):
-        try:
-            TwoPhotonReferenceAlignment.insert1(dict(
-                subject_name=subject_name,
-                ref_num=int(sel_ref_num),
-                session_name=tp_row['session_name'],
-                dataset_name=tp_row['dataset_name'],
-                rotation=float(p['rot']),
-                scale=float(p['scale']),
-                transpose=bool(p['transpose']),
-                ratio=float(p['ratio']),
-                origin=np.array([p['ox'], p['oy']], dtype=float),
-                fov_offset=fov_offset,
-            ), replace=True)
-            get_2p_alignments.clear()
-            get_saved_alignment.clear()
-            st.session_state['ir_loaded_align'] = True
-            st.toast(f"Saved alignment: {tp_row['session_name']}/{tp_row['dataset_name']}"
-                     f" → ref_num={sel_ref_num}")
-            st.rerun()
-        except Exception as exc:
-            st.error(str(exc))
+    def alignment_row():
+        return dict(subject_name=subject_name, ref_num=int(sel_ref_num),
+                    session_name=tp_row['session_name'], dataset_name=tp_row['dataset_name'],
+                    rotation=float(p['rot']), scale=float(p['scale']),
+                    transpose=bool(p['transpose']), ratio=float(p['ratio']),
+                    origin=np.array([p['ox'], p['oy']], dtype=float), fov_offset=fov_offset)
+
+    def saved(_):
+        get_2p_alignments.clear()
+        get_saved_alignment.clear()
+        st.session_state['ir_loaded_align'] = True
+        st.toast(f"Saved alignment: {tp_row['session_name']}/{tp_row['dataset_name']}"
+                 f" → ref_num={sel_ref_num}")
+        st.rerun()
+
+    _save_button('Save TwoPhotonReferenceAlignment', TwoPhotonReferenceAlignment,
+                 alignment_row, 'ir_2p_save', saved)

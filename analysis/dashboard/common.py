@@ -87,6 +87,81 @@ def _refresh_button(refresh_key, label='↻ Refresh'):
         st.rerun()
 
 
+def _plural(n, word):
+    return f"{n} {word}{'' if n == 1 else 's'}"
+
+
+def _save_button(label, table, make_row, key, on_saved, where=None, disabled=False):
+    """Primary Save button that writes ``make_row()`` to ``table``, replacing the
+    row with the same key.
+
+    A plain ``insert1(replace=True)`` fails once other rows reference the row
+    (e.g. CellSegmentationAtlas computed from an alignment). Here the rows
+    computed from it are listed and, after confirmation, deleted with it (they
+    would be out of date) so they can be populated again; rows entered by hand
+    block the save. ``on_saved(row)`` runs after saving (clear caches, message,
+    rerun). ``where``: container for the button (default: the page).
+    """
+    import streamlit as st
+    from ..utils import replace_row, DependentRowsError
+
+    pend, note = f'{key}_pending', f'{key}_note'
+
+    def save(row, delete_computed):
+        deleted = replace_row(table, row, delete_computed=delete_computed)
+        st.session_state.pop(pend, None)
+        if deleted:
+            st.session_state[note] = (
+                'Deleted ' + ', '.join(_plural(d['n'], f"{d['table']} row") for d in deleted) +
+                ' computed from the old values. Populate them again to recompute them '
+                '(CellSegmentationAtlas: **Populate** in the Cell Atlas tab).')
+        on_saved(row)
+
+    if (where or st).button(label, type='primary', key=key, disabled=disabled):
+        st.session_state.pop(note, None)
+        try:
+            save(make_row(), delete_computed=False)
+        except DependentRowsError as err:
+            st.session_state[pend] = err
+        except Exception as exc:
+            st.error(f'Not saved: {exc}')
+    if note in st.session_state:
+        st.info(st.session_state[note])
+
+    err = st.session_state.get(pend)
+    if err is None:
+        return
+    row = make_row()
+    if row is None or any(row.get(k) != v for k, v in err.key.items()):
+        st.session_state.pop(pend, None)           # selection changed since: Save again
+        return
+    deps = '\n'.join('- ' + _plural(d['n'], '`' + d['table'] + '` row') + f" ({d['tier']})"
+                     for d in err.dependents)
+    with st.container(border=True):
+        if err.manual:
+            st.error(f'Not saved: this {err.table} row already exists and these rows use it:\n\n'
+                     f'{deps}\n\nRows entered by hand are not deleted from here: delete them '
+                     f'first, or save under another key.')
+            if st.button('OK', key=f'{key}_cancel'):
+                st.session_state.pop(pend, None)
+                st.rerun()
+            return
+        st.warning(f'This {err.table} row already exists, and these rows were computed from '
+                   f'it:\n\n{deps}\n\nSaving deletes them (they would be out of date); '
+                   f'populate them again afterwards.')
+        buttons = st.container(horizontal=True)
+        if buttons.button(f'Delete {_plural(err.n_computed, "computed row")} and save',
+                          type='primary', key=f'{key}_confirm'):
+            try:
+                save(row, delete_computed=True)
+            except Exception as exc:
+                st.session_state.pop(pend, None)
+                st.error(f'Not saved: {exc}')
+        if buttons.button('Cancel', key=f'{key}_cancel'):
+            st.session_state.pop(pend, None)
+            st.rerun()
+
+
 # Quick-reference descriptions of the pluginschema classes, shown at the bottom
 # of each tab. Each entry: (one-line description, {method signature: purpose},
 # {part-table name: purpose}).

@@ -2,7 +2,7 @@ import numpy as np
 import streamlit as st
 
 from . import image_canvas
-from .common import _tab_cache_factory, _refresh_button
+from .common import _tab_cache_factory, _refresh_button, _save_button
 
 
 @st.fragment
@@ -104,18 +104,19 @@ def _window_mask_tab(schema, WfieldParameters, WfieldStack):
     if circlepar is not None:
         xc, yc, r = circlepar
         resolution = windowsize / (2 * r) if r > 0 else None
-        if st.button('Save to ImagingWindow', type='primary', key='wf_mask_save'):
-            ImagingWindow.insert1(dict(
-                **widefield_key,
-                window_size=float(windowsize),
-                resolution=float(resolution) if resolution else None,
-                points=np.array(points, dtype=float),
-                circle_parameters=np.array([xc, yc, r], dtype=float),
-            ), replace=True)
+        def window_row():
+            return dict(**widefield_key, window_size=float(windowsize),
+                        resolution=float(resolution) if resolution else None,
+                        points=np.array(points, dtype=float),
+                        circle_parameters=np.array([xc, yc, r], dtype=float))
+
+        def saved(_):
             get_imaging_window.clear()
             st.toast(f'Saved ImagingWindow — center=({xc:.0f}, {yc:.0f}), '
                      f'radius={r:.1f} px, resolution={resolution:.4f} mm/px.')
             st.rerun()
+
+        _save_button('Save to ImagingWindow', ImagingWindow, window_row, 'wf_mask_save', saved)
 
     if existing:
         with st.expander('Delete ImagingWindow entry'):

@@ -533,6 +533,17 @@ rois[0]['region_distance']                 # signed distance to region edge, mm 
 
 The dashboard **Cell Atlas** tab drives the whole flow: a **Populate** button (showing populated vs. pending counts), multiselects to pick sessions across one or several subjects, and a scatter of ROI positions over the atlas contours — coloured by session, subject, or region, with a per-region count table.
 
+**Changing an alignment or atlas transform after populating.** Its `CellSegmentationAtlas` rows were computed with the old values, so the row cannot simply be replaced (MySQL refuses: *Cannot delete or update a parent row*). Save in the dashboard (and in napari) lists the rows computed from it and, once you confirm, deletes exactly those and saves; then **Populate** again. Rows entered by hand that depend on it (e.g. the alignments of an `ImagingReference`) are never deleted: the save is refused instead. From code:
+
+```python
+from pwfield.utils import replace_row, downstream_rows
+downstream_rows(pwfield.TwoPhotonReferenceAlignment & key)       # what depends on the row
+replace_row(pwfield.TwoPhotonReferenceAlignment, new_row, delete_computed=True)
+pwfield.CellSegmentationAtlas.populate()
+```
+
+Avoid `(WidefieldAtlasTransform & key).delete()` for this: with DataJoint 0.14.1, a cascading delete through a renamed foreign key (as `CellSegmentationAtlas` uses for the transform) deleted every row of the child table in a test, not only those of the deleted transform. `replace_row` deletes only the rows that reference the old row.
+
 ---
 
 ## Stimulus responses
