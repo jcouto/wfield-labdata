@@ -1,125 +1,49 @@
-import base64
 import numpy as np
 import pandas as pd
 import streamlit as st
 
-from .common import (_normalize_with_pct, _altair_image,
+from .common import (_altair_image, _to_base64,
                      _tab_cache_factory, _refresh_button)
+from .image_canvas import display_rgb as _display_rgb, jpeg_url, image_url as _canvas_image_url
+
+# ---------------------------------------------------------------------------
+# Static overlays (Infer view): cv2 drawing on a uint8 copy of the image, sent
+# as JPEG. Manual and Landmarks alignment run in the browser (image_canvas.py).
+# ---------------------------------------------------------------------------
+
+_CONTOUR_RGB = (255, 165, 0)        # atlas contours
+_MAX_DISPLAY = 900                  # longest side of the static overlays
 
 
-def _render_atlas_overlay(mean_proj, ccf_regions_dict, reference_point,
-                          resolution, rotation=0., scale=1., ratio=1.,
-                          circle_params=None, mirror=False):
-    """Render atlas contours on mean_proj. Returns base64 PNG URL."""
-    import matplotlib
-    matplotlib.use('Agg')
-    import matplotlib.pyplot as plt
-    import pandas as pd_
-    from ..utils import build_atlas_transform, transform_atlas_regions
-
-    regions = pd_.DataFrame(ccf_regions_dict)
-    M = build_atlas_transform(
-        bregma_xy=reference_point,
-        resolution=float(resolution),
-        rotation=float(rotation),
-        scale=float(scale),
-        ratio=float(ratio),
-        mirror=bool(mirror),
-    )
-    transformed = transform_atlas_regions(regions, M)
-
-    mean_proj = np.squeeze(mean_proj)
-    img_h, img_w = mean_proj.shape[:2]
-    fig, ax = plt.subplots(figsize=(5, 5 * img_h / img_w), dpi=100, facecolor='k')
-    ax.set_facecolor('k')
-    is_rgb = mean_proj.ndim == 3 and mean_proj.shape[2] == 3
-    if is_rgb:
-        ax.imshow(mean_proj, origin='upper', aspect='auto')
-    else:
-        ax.imshow(mean_proj, cmap='gray', origin='upper', aspect='auto')
-    for _, row in transformed.iterrows():
-        ax.plot(np.asarray(row['left_x']),  np.asarray(row['left_y']),  '-', color='orange', lw=0.8)
-        ax.plot(np.asarray(row['right_x']), np.asarray(row['right_y']), '-', color='orange', lw=0.8)
-    ax.plot(reference_point[0], reference_point[1], 'r+', markersize=14, markeredgewidth=2)
-    if circle_params is not None:
-        import matplotlib.patches as mpatches
-        xc, yc, r = circle_params
-        ax.add_patch(mpatches.Circle((xc, yc), r, fill=False,
-                                      edgecolor='black', linewidth=2))
-    ax.set_xlim(0, img_w)
-    ax.set_ylim(img_h, 0)
-    ax.axis('off')
-    fig.tight_layout(pad=0.05)
-
-    import io
-    buf = io.BytesIO()
-    fig.savefig(buf, format='png', bbox_inches='tight', dpi=100, facecolor='k')
-    plt.close(fig)
-    buf.seek(0)
-    return 'data:image/png;base64,' + base64.b64encode(buf.read()).decode()
+@st.cache_resource(show_spinner=False, max_entries=8)
+def _contours_mm(atlas_name, _ccf_regions):
+    """Atlas region contours as (N, 2) mm arrays, parsed once per atlas."""
+    from ..utils import atlas_contours
+    return [c['xy'] for c in atlas_contours(_ccf_regions)]
 
 
-def _render_img_with_landmarks(arr, points, dot_color=(0, 140, 255)):
-    """Render float/uint image as base64 PNG with coloured landmark dots."""
-    from PIL import Image as PILImage, ImageDraw
-    arr = np.squeeze(arr)
-    if arr.ndim == 3 and arr.shape[2] == 3:
-        rgb = arr if arr.dtype == np.uint8 else _normalize_with_pct(arr).reshape(arr.shape[:2] + (3,)).astype(np.uint8)
-    else:
-        norm = _normalize_with_pct(arr.astype(float))
-        rgb = np.stack([norm] * 3, axis=-1).astype(np.uint8)
-    pil = PILImage.fromarray(rgb)
-    draw = ImageDraw.Draw(pil)
-    for x, y in points:
-        r = 6
-        draw.ellipse([x - r, y - r, x + r, y + r],
-                     fill=dot_color, outline=(255, 255, 255), width=1)
-    import io
-    buf = io.BytesIO()
-    pil.save(buf, format='PNG')
-    buf.seek(0)
-    return 'data:image/png;base64,' + base64.b64encode(buf.read()).decode()
+def _draw(rgb, contours, M, color=_CONTOUR_RGB):
+    """Atlas contours (mm, mapped by the 3x3 ``M``) drawn on a copy of ``rgb``."""
+    import cv2
+    out = rgb.copy()
+    lw = max(1, int(round(max(out.shape[:2]) / 600)))
+    M = np.asarray(M, dtype=float)
+    A, t = M[:2, :2], M[:2, 2]
+    # shift=2: quarter-pixel vertex precision
+    polys = [np.round((c @ A.T + t) * 4).astype(np.int32) for c in contours]
+    cv2.polylines(out, polys, False, color, lw, cv2.LINE_AA, shift=2)
+    return out
 
 
-def _altair_clickable(url, img_w, img_h, width=380, title=''):
-    """Altair image chart with a transparent grid overlay for click detection."""
-    import altair as alt
-    x_sc = alt.Scale(domain=[0, img_w])
-    y_sc = alt.Scale(domain=[img_h, 0])
-    step = max(4, min(img_w, img_h) // 64)
-    xs, ys = np.arange(0, img_w, step, dtype=float), np.arange(0, img_h, step, dtype=float)
-    xx, yy = np.meshgrid(xs, ys)
-    height = max(200, int(width * img_h / img_w))
-    img_layer = (
-        alt.Chart(pd.DataFrame([{'x': 0, 'y': 0, 'x2': img_w, 'y2': img_h, 'url': url}]))
-        .mark_image(aspect=False)
-        .encode(x=alt.X('x:Q', scale=x_sc, axis=None),
-                y=alt.Y('y:Q', scale=y_sc, axis=None),
-                x2='x2:Q', y2='y2:Q', url='url:N',
-                tooltip=alt.value(None))
-    )
-    click_sel = alt.selection_point(name='pt_click', on='click',
-                                    nearest=True, encodings=['x', 'y'])
-    grid_layer = (
-        alt.Chart(pd.DataFrame({'x': xx.ravel(), 'y': yy.ravel()}))
-        .mark_point(opacity=0, size=step * step * 4)
-        .encode(x=alt.X('x:Q', scale=x_sc, axis=None),
-                y=alt.Y('y:Q', scale=y_sc, axis=None))
-        .add_params(click_sel)
-    )
-    return (alt.layer(img_layer, grid_layer)
-            .properties(width=width, height=height, title=title)
-            .interactive())
+@st.cache_resource(show_spinner=False, max_entries=8)
+def _contours_payload(atlas_name, _contours):
+    from .image_canvas import contours_payload
+    return contours_payload(_contours)
 
 
-def _extract_click(event):
-    """Return (x, y) from an Altair on_select event, or None."""
-    sel = (event.selection or {}).get('pt_click', [])
-    if sel:
-        x, y = sel[0].get('x'), sel[0].get('y')
-        if x is not None and y is not None:
-            return float(x), float(y)
-    return None
+def _render_atlas_overlay(image, contours, M):
+    """Data URL of ``image`` with the atlas contours mapped by ``M``."""
+    return jpeg_url(_draw(_display_rgb(image), contours, M), _MAX_DISPLAY)
 
 
 @st.fragment
@@ -226,6 +150,9 @@ def _atlas_alignment_tab(schema, WfieldParameters, WfieldStack):
                                   'transform_matrix', 'transform_matrix_inverse')]
         with st.expander(f'{len(existing)} existing transform(s)'):
             st.dataframe(pd.DataFrame(existing)[disp_cols], hide_index=True)
+    _napari_launcher(schema, sel_key, atlas_name, transform_id,
+                     clear_caches=lambda: (get_existing_transforms.clear(),
+                                           get_subject_transforms.clear()))
 
     # Reference image: mean_proj (if stack available) or any WidefieldResponse projection
     _DEFAULT_IMG = 'mean_proj (WfieldStack)'
@@ -250,43 +177,198 @@ def _atlas_alignment_tab(schema, WfieldParameters, WfieldStack):
                                                 rn, pn)
         atlas_row      = get_atlas_row(atlas_name)
         imaging_window = get_imaging_window(subject_name, session_name, dataset_name)
+    contours = _contours_mm(atlas_name, atlas_row['ccf_regions'])
 
     # Segmented control instead of st.tabs so only the active method's body runs
     # on each rerun (both render full-size image charts).
     views = {
         'Manual': lambda: _atlas_manual_subtab(
-            sel_key, atlas_name, transform_id, ref_image, atlas_row, imaging_window,
+            sel_key, atlas_name, transform_id, ref_image, contours, imaging_window,
             WidefieldAtlasTransform, get_existing_transforms),
         'Landmarks': lambda: _atlas_landmarks_subtab(
-            sel_key, atlas_name, transform_id, ref_image, atlas_row,
+            sel_key, atlas_name, transform_id, ref_image, atlas_row, contours,
             WidefieldAtlasTransform, get_existing_transforms),
         'Infer from existing': lambda: _atlas_infer_subtab(
-            sel_key, atlas_name, transform_id, ref_image, atlas_row, imaging_window,
+            sel_key, atlas_name, transform_id, ref_image, contours, imaging_window,
             stack_ids, analysis_id, WidefieldAtlasTransform,
             get_existing_transforms, get_subject_transforms, get_mean_proj_at),
     }
     default = 'Manual'
-    active = st.segmented_control('method', list(views), default=default,
-                                  selection_mode='single', key='at_active_view',
-                                  label_visibility='collapsed')
+    # The view is seeded through session state (not `default=`) so another view can
+    # switch it: a widget's state can only be set before the widget is drawn.
+    if 'at_active_view_next' in st.session_state:
+        st.session_state['at_active_view'] = st.session_state.pop('at_active_view_next')
+    st.session_state.setdefault('at_active_view', default)
+    active = st.segmented_control('method', list(views), selection_mode='single',
+                                  key='at_active_view', label_visibility='collapsed')
     views.get(active, views[default])()   # segmented_control can return None
 
 
-def _atlas_manual_subtab(sel_key, atlas_name, transform_id,
-                          mean_proj, atlas_row, imaging_window,
-                          WidefieldAtlasTransform, get_existing_transforms):
+def _napari_unavailable():
+    """Why napari cannot open from this dashboard, or None."""
+    import importlib.util
+    import os
+    import sys
+    if importlib.util.find_spec('napari') is None:
+        return ('napari is not installed in the Python running the dashboard '
+                '(`pip install "napari[all]"`).')
+    if sys.platform.startswith('linux') and not (os.environ.get('DISPLAY')
+                                                 or os.environ.get('WAYLAND_DISPLAY')):
+        return 'The computer running the dashboard has no display (DISPLAY is not set).'
+    return None
+
+
+def _napari_saves(log_path):
+    """Rows reported by a napari process launched from here (one per save)."""
+    import json
+    from ..napari_alignment import SAVED_MARK
+    try:
+        with open(log_path) as f:
+            return [json.loads(line[len(SAVED_MARK):]) for line in f
+                    if line.startswith(SAVED_MARK)]
+    except (OSError, ValueError):
+        return []
+
+
+def _log_tail(log_path, n=30):
+    try:
+        with open(log_path) as f:
+            return ''.join(f.readlines()[-n:])
+    except OSError:
+        return ''
+
+
+def _napari_launcher(schema, sel_key, atlas_name, transform_id, clear_caches):
+    """'Open in napari' button: runs the napari aligner for this session in its own
+    process (on the computer running the dashboard; Streamlit cannot run Qt) and
+    reloads this tab whenever napari saves."""
+    import os
+    import socket
+    from .. import napari_alignment
+
+    run = st.session_state.get('at_napari')
+    running = run is not None and run['proc'].poll() is None
+    reason = _napari_unavailable()
+    project = getattr(schema, 'schema_project', None)          # the database the dashboard uses
+    plugin = napari_alignment.__name__.rpartition('.')[0]       # e.g. pwfield
+    host = socket.gethostname()
+    this = (f"{sel_key['subject_name']} / {sel_key['session_name']} / "
+            f"{sel_key['dataset_name']}, {atlas_name} id {transform_id}")
+
+    row = st.container(horizontal=True, vertical_alignment='center')
+    if running:
+        tip = f"napari is already open for {run['label']}; close that window first."
+    else:
+        tip = reason or (f'Opens {this} in napari on {host}: drag bregma or landmark pins '
+                         'and the atlas follows. Save there writes WidefieldAtlasTransform '
+                         'and this page reloads it.')
+
+    def launch():      # a callback runs before the page, so the button draws disabled at once
+        old = st.session_state.get('at_napari')
+        if old is not None and old['proc'].poll() is not None:     # its window was closed
+            try:
+                os.remove(old['log'])
+            except OSError:
+                pass
+        proc, log = napari_alignment.launch_napari_aligner(
+            sel_key, atlas_name=atlas_name, atlas_transform_id=transform_id, project=project)
+        st.session_state['at_napari'] = dict(proc=proc, log=log, saves=0, label=this)
+
+    row.button('Open in napari', icon=':material/open_in_new:', key='at_napari_open',
+               disabled=bool(reason) or running, help=tip, on_click=launch)
+    with row.popover('From Python', icon=':material/code:'):
+        st.code((f"import os\nos.environ['LABDATA_DATABASE_PROJECT'] = {project!r}\n"
+                 if project else '') +
+                'from labdata import *\n'
+                f'{plugin}.align_atlas_napari(\n'
+                f"    dict(subject_name={sel_key['subject_name']!r}, "
+                f"session_name={sel_key['session_name']!r},\n"
+                f"         dataset_name={sel_key['dataset_name']!r}),\n"
+                f'    atlas_name={atlas_name!r}, atlas_transform_id={transform_id})',
+                language='python')
+        st.caption('For a napari window on another computer: run it in IPython '
+                   '(after `%gui qt`) or a script there, then press ↻ Refresh here.')
+
+    remote = getattr(st.context, 'ip_address', None)   # None for a browser on this computer
+
+    # Polls the napari process every 2 s while it is open (only this fragment reruns).
+    @st.fragment(run_every=2 if running else None)
+    def status():
+        if run is None:
+            if reason:
+                st.caption(reason)
+            elif remote:
+                st.caption(f'The napari window opens on {host}, the computer running the '
+                           'dashboard.')
+            return
+        saves = _napari_saves(run['log'])
+        if len(saves) > run['saves']:            # napari saved: reload what it wrote
+            run['saves'] = len(saves)
+            saved = saves[-1]
+            clear_caches()
+            scope = _manual_scope(saved, saved['atlas_name'], saved['atlas_transform_id'])
+            st.session_state.pop(f'at_m_{scope}_p', None)        # views re-read the row
+            st.session_state.pop(f'at_l_{scope}_pairs', None)
+            if scope == _manual_scope(sel_key, atlas_name, transform_id):
+                st.session_state['at_active_view_next'] = (
+                    'Landmarks' if saved['transform_type'] == 'landmarks' else 'Manual')
+            st.rerun()
+        code = run['proc'].poll()
+        last = ''
+        if saves:
+            tid = saves[-1]['atlas_transform_id']
+            last = f" Last save: {saves[-1]['transform_type']} id {tid}"
+            if _manual_scope(saves[-1], saves[-1]['atlas_name'], tid) != \
+                    _manual_scope(sel_key, atlas_name, transform_id):
+                last += ' (select it above to see it here)'
+            last += '.'
+        if code is None:
+            st.caption(f"napari is open for {run['label']} (on {host}; the window may be behind "
+                       f"this one). Save in its dock and this page loads it.{last}")
+            return
+        if code == 0:
+            st.caption(f"napari closed{'' if saves else ' without saving'}.{last}")
+        else:
+            st.error(f"napari stopped with an error (exit code {code}).{last}")
+            with st.expander('napari output'):
+                st.code(_log_tail(run['log']), language=None)
+        if running:                              # stop polling
+            st.rerun()
+
+    status()          # below the buttons, so a long message never squeezes them
+
+
+def _manual_scope(sel_key, atlas_name, transform_id):
+    return (f"{sel_key['subject_name']}|{sel_key['session_name']}|{sel_key['dataset_name']}"
+            f"|{atlas_name}|{transform_id}")
+
+
+def _set_manual_params(scope, **params):
+    """Push manual parameters for a scope (e.g. from the Infer view); the canvas
+    takes them because the revision changes."""
+    base = f'at_m_{scope}'
+    st.session_state[f'{base}_p'] = dict(params)
+    st.session_state[f'{base}_rev'] = st.session_state.get(f'{base}_rev', 0) + 1
+
+
+def _canvas_unavailable():
+    st.warning('The interactive alignment needs Streamlit ≥ 1.51 (`st.components.v2`). '
+               'Upgrade Streamlit, or align in napari (see above).')
+
+
+def _atlas_manual_subtab(sel_key, atlas_name, transform_id, mean_proj, contours,
+                         imaging_window, WidefieldAtlasTransform, get_existing_transforms):
+    from . import image_canvas
+    if not image_canvas.available():
+        _canvas_unavailable()
+        return
     subject_name = sel_key['subject_name']
     session_name = sel_key['session_name']
     dataset_name = sel_key['dataset_name']
     img_h, img_w = mean_proj.shape[:2]
     # transform_id is part of the scope so picking a saved transform reloads its parameters
-    scope = f'{subject_name}|{session_name}|{dataset_name}|{atlas_name}|{transform_id}'
-
-    # Drain pending bregma click into slider state before widgets render
-    for k in ('rx', 'ry'):
-        pkey = f'at_m_{scope}_{k}_pend'
-        if pkey in st.session_state:
-            st.session_state[f'at_m_{scope}_{k}'] = st.session_state.pop(pkey)
+    scope = _manual_scope(sel_key, atlas_name, transform_id)
+    base = f'at_m_{scope}'
 
     # Default resolution: from ImagingWindow if available, else 0.025
     iw_res = float(imaging_window['resolution']) if (
@@ -295,273 +377,150 @@ def _atlas_manual_subtab(sel_key, atlas_name, transform_id,
                  if imaging_window and imaging_window.get('circle_parameters') is not None
                  else None)
 
-    # Pre-populate from DB on first load
-    if f'at_m_{scope}_init' not in st.session_state:
+    # Parameters live in a plain session dict (the browser owns them while editing;
+    # bumping the revision pushes new values to it).
+    p_key, rev_key = f'{base}_p', f'{base}_rev'
+    if p_key not in st.session_state:
         saved = next((r for r in get_existing_transforms(
                           subject_name, session_name, dataset_name, atlas_name)
                       if r['atlas_transform_id'] == transform_id
                       and r['transform_type'] == 'manual'), None)
+        p = dict(rx=img_w / 2., ry=img_h / 2., rot=0., scale=1., ratio=1., res=iw_res,
+                 mirror=False)
         if saved:
             rp = np.asarray(saved['reference_point']).ravel()
-            st.session_state[f'at_m_{scope}_rx']    = float(rp[0])
-            st.session_state[f'at_m_{scope}_ry']    = float(rp[1])
-            st.session_state[f'at_m_{scope}_rot']    = float(saved.get('rotation') or 0.)
-            st.session_state[f'at_m_{scope}_scale']  = float(saved.get('scale')    or 1.)
-            st.session_state[f'at_m_{scope}_ratio']  = float(saved.get('ratio')    or 1.)
-            st.session_state[f'at_m_{scope}_res']    = float(saved.get('resolution') or iw_res)
-            st.session_state[f'at_m_{scope}_mirror'] = bool(saved.get('mirror') or False)
-        else:
-            st.session_state[f'at_m_{scope}_res'] = iw_res
-        st.session_state[f'at_m_{scope}_init'] = True
+            p.update(rx=float(rp[0]), ry=float(rp[1]),
+                     rot=float(saved.get('rotation') or 0.),
+                     scale=float(saved.get('scale') or 1.),
+                     ratio=float(saved.get('ratio') or 1.),
+                     res=float(saved.get('resolution') or iw_res),
+                     mirror=bool(saved.get('mirror') or False))
+        st.session_state[p_key] = p
+        st.session_state[rev_key] = st.session_state.get(rev_key, 0) + 1
+    p = st.session_state[p_key]
 
-    c1, c2, c3, c4, c5 = st.columns([2, 2, 2, 2, 1])
-    resolution = c1.number_input('Resolution (mm/px)', value=iw_res, step=0.001,
-                                  format='%.4f', key=f'at_m_{scope}_res',
-                                  help='mm per widefield pixel')
-    rotation   = c2.slider('Rotation (°)', -180., 180., 0., step=0.5,
-                             key=f'at_m_{scope}_rot')
-    scale      = c3.slider('Scale',          0.1,   5.0, 1., step=0.05,
-                             key=f'at_m_{scope}_scale')
-    ratio      = c4.slider('X/Y ratio',      0.5,   2.0, 1., step=0.01,
-                             key=f'at_m_{scope}_ratio')
-    mirror     = c5.checkbox('Mirror X', value=False, key=f'at_m_{scope}_mirror',
-                              help='Flip the atlas left/right (for imaging setups where the x-axis is reversed)')
+    committed = image_canvas.manual_canvas(
+        key=f'{base}_canvas', image_url=_canvas_image_url(mean_proj), img_w=img_w, img_h=img_h,
+        contours=_contours_payload(atlas_name, contours), params=p,
+        rev=st.session_state[rev_key], circle=iw_circle)
+    if committed:
+        p.update({k: committed[k] for k in p if committed.get(k) is not None})
 
-    ref_x = float(st.session_state.get(f'at_m_{scope}_rx', img_w / 2))
-    ref_y = float(st.session_state.get(f'at_m_{scope}_ry', img_h / 2))
-    st.caption(f'Bregma: ({ref_x:.0f}, {ref_y:.0f}) px — click the image to reposition')
-
-    url = _render_atlas_overlay(mean_proj, atlas_row['ccf_regions'],
-                                 [ref_x, ref_y], resolution, rotation, scale, ratio,
-                                 circle_params=iw_circle, mirror=mirror)
-    chart = _altair_clickable(url, img_w, img_h, width=460,
-                               title='Click to set bregma · atlas contours overlaid')
-    last_key = f'at_m_{scope}_last'
-    event = st.altair_chart(chart, on_select='rerun',
-                             key=f'at_m_{scope}_chart', width='content')
-    click = _extract_click(event)
-    if click and list(click) != st.session_state.get(last_key):
-        st.session_state[last_key] = list(click)
-        st.session_state[f'at_m_{scope}_rx_pend'] = click[0]
-        st.session_state[f'at_m_{scope}_ry_pend'] = click[1]
-        st.rerun(scope='fragment')
-
-    if st.button('Save manual transform', type='primary', key=f'at_m_{scope}_save'):
+    if st.button('Save manual transform', type='primary', key=f'{base}_save'):
         WidefieldAtlasTransform.insert1(dict(
             **sel_key,
             atlas_name=atlas_name,
             atlas_transform_id=transform_id,
             transform_type='manual',
-            reference_point=[ref_x, ref_y],
-            resolution=float(resolution),
-            rotation=float(rotation),
-            scale=float(scale),
-            ratio=float(ratio),
-            mirror=int(mirror),
+            reference_point=[float(p['rx']), float(p['ry'])],
+            resolution=float(p['res']),
+            rotation=float(p['rot']),
+            scale=float(p['scale']),
+            ratio=float(p['ratio']),
+            mirror=int(bool(p['mirror'])),
         ), replace=True)
         get_existing_transforms.clear()
-        st.success(f'Saved manual transform id={transform_id}.')
-        st.rerun(scope='fragment')
+        st.success(f"Saved manual transform id={transform_id}: bregma ({p['rx']:.1f}, "
+                   f"{p['ry']:.1f}) px, {p['res']:.5f} mm/px, rotation {p['rot']:.2f}°, "
+                   f"scale {p['scale']:.3f}, ratio {p['ratio']:.3f}"
+                   f"{', mirrored' if p['mirror'] else ''}.")
 
 
-def _atlas_landmarks_subtab(sel_key, atlas_name, transform_id,
-                              mean_proj, atlas_row,
-                              WidefieldAtlasTransform, get_existing_transforms):
+def _atlas_landmarks_subtab(sel_key, atlas_name, transform_id, mean_proj, atlas_row,
+                            contours, WidefieldAtlasTransform, get_existing_transforms):
+    from . import image_canvas
+    from ..utils import similarity_from_landmarks, transform_coordinates
+    if not image_canvas.available():
+        _canvas_unavailable()
+        return
     subject_name = sel_key['subject_name']
     session_name = sel_key['session_name']
     dataset_name = sel_key['dataset_name']
     img_h, img_w = mean_proj.shape[:2]
-    proj         = atlas_row['projection']
-    atlas_res    = float(atlas_row['resolution'])          # mm / atlas pixel
-    ref_row_a, ref_col_a = atlas_row['reference_point']   # [row, col]
-    atlas_h, atlas_w = proj.shape
-    scope = f'{subject_name}|{session_name}|{dataset_name}|{atlas_name}|{transform_id}'
+    proj = np.squeeze(np.asarray(atlas_row['projection']))
+    atlas_res = float(atlas_row['resolution'])             # mm / atlas pixel
+    ref_row_a, ref_col_a = atlas_row['reference_point']    # [row, col]
+    atlas_h, atlas_w = proj.shape[:2]
+    scope = _manual_scope(sel_key, atlas_name, transform_id)
+    base = f'at_l_{scope}'
+    rows_key, rev_key = f'{base}_pairs', f'{base}_rev'
 
-    wf_key   = f'at_l_{scope}_wf'
-    at_key   = f'at_l_{scope}_at'
-    wf_last  = f'at_l_{scope}_wf_last'
-    at_last  = f'at_l_{scope}_at_last'
-
-    # On first load of this transform, pre-populate points from a saved landmark transform.
-    if f'{at_key}_init' not in st.session_state:
-        st.session_state[f'{at_key}_init'] = True
+    # [[image x, image y, atlas x mm, atlas y mm], ...] (NaN = missing);
+    # on first load of this transform, pre-populate from a saved landmark transform.
+    if rows_key not in st.session_state:
         saved = next((r for r in get_existing_transforms(
                           subject_name, session_name, dataset_name, atlas_name)
                       if r['atlas_transform_id'] == transform_id
                       and r['transform_type'] == 'landmarks'), None)
-        wf_init, at_init = [], []
+        rows = []
         if saved and saved.get('landmarks') is not None \
                 and saved.get('landmarks_match') is not None:
-            lm  = pd.DataFrame(saved['landmarks'])        # atlas-space, mm from bregma (x, y)
-            lmm = pd.DataFrame(saved['landmarks_match'])  # widefield pixels (x=col, y=row)
-            at_init = [[float(x) / atlas_res + ref_col_a, float(y) / atlas_res + ref_row_a]
-                       for x, y in zip(lm['x'], lm['y'])]
-            wf_init = [[float(x), float(y)] for x, y in zip(lmm['x'], lmm['y'])]
-        st.session_state[wf_key] = wf_init
-        st.session_state[at_key] = at_init
-    st.session_state.setdefault(wf_key, [])
-    st.session_state.setdefault(at_key, [])
+            lm, lmm = saved['landmarks'], saved['landmarks_match']    # atlas mm, widefield px
+            rows = [[float(a), float(b), float(c), float(d)]
+                    for a, b, c, d in zip(lmm['x'], lmm['y'], lm['x'], lm['y'])]
+        st.session_state[rows_key] = rows
+        st.session_state[rev_key] = st.session_state.get(rev_key, 0) + 1
 
-    wf_pts    = st.session_state[wf_key]    # [[col, row], …] in widefield pixels
-    atlas_pts = st.session_state[at_key]    # [[col, row], …] in atlas pixels
-    n_wf, n_at = len(wf_pts), len(atlas_pts)
-    n_pairs   = min(n_wf, n_at)
+    committed = image_canvas.landmarks_canvas(
+        key=f'{base}_canvas', image_url=_canvas_image_url(mean_proj), img_w=img_w, img_h=img_h,
+        atlas_url=_canvas_image_url(proj), atlas_w=atlas_w, atlas_h=atlas_h,
+        atlas_ref=(ref_col_a, ref_row_a), atlas_res=atlas_res,
+        contours=_contours_payload(atlas_name, contours),
+        pairs=st.session_state[rows_key], rev=st.session_state[rev_key])
+    if committed is not None:
+        st.session_state[rows_key] = [[np.nan if v is None else float(v) for v in r]
+                                      for r in committed]
+    arr = np.asarray(st.session_state[rows_key], dtype=float).reshape(-1, 4)
+    complete = np.isfinite(arr).all(axis=1)
+    n_pairs = int(complete.sum())
 
-    st.caption(f'Image landmarks: **{n_wf}**  ·  Atlas landmarks: **{n_at}**  ·  '
-               f'Pairs: **{n_pairs}** (need ≥ 3)')
-
-    lm_col1, lm_col2 = st.columns(2)
-
-    with lm_col1:
-        st.write('**Widefield image** — click to add landmark')
-        url_wf = _render_img_with_landmarks(mean_proj, wf_pts, dot_color=(0, 140, 255))
-        ev_wf = st.altair_chart(
-            _altair_clickable(url_wf, img_w, img_h, width=340,
-                              title='Widefield landmarks (blue)'),
-            on_select='rerun', key=f'at_l_{scope}_wf_chart', width='content')
-        click_wf = _extract_click(ev_wf)
-        if click_wf and list(click_wf) != st.session_state.get(wf_last):
-            st.session_state[wf_last] = list(click_wf)
-            wf_pts.append(list(click_wf))
-            st.session_state[wf_key] = wf_pts
-            st.rerun(scope='fragment')
-
-    with lm_col2:
-        st.write('**Atlas projection** — click to add landmark')
-        url_at = _render_img_with_landmarks(proj, atlas_pts, dot_color=(255, 140, 0))
-        ev_at = st.altair_chart(
-            _altair_clickable(url_at, atlas_w, atlas_h, width=340,
-                              title='Atlas landmarks (orange)'),
-            on_select='rerun', key=f'at_l_{scope}_at_chart', width='content')
-        click_at = _extract_click(ev_at)
-        if click_at and list(click_at) != st.session_state.get(at_last):
-            st.session_state[at_last] = list(click_at)
-            atlas_pts.append(list(click_at))
-            st.session_state[at_key] = atlas_pts
-            st.rerun(scope='fragment')
-
-    bc1, bc2, bc3, bc4 = st.columns(4)
-    if bc1.button('Clear image pts',  key=f'at_l_{scope}_clwf'):
-        st.session_state[wf_key] = []; st.session_state.pop(wf_last, None)
-        st.rerun(scope='fragment')
-    if bc2.button('Undo image pt',    key=f'at_l_{scope}_unwf',  disabled=n_wf == 0):
-        st.session_state[wf_key] = wf_pts[:-1]; st.rerun(scope='fragment')
-    if bc3.button('Clear atlas pts',  key=f'at_l_{scope}_clat'):
-        st.session_state[at_key] = []; st.session_state.pop(at_last, None)
-        st.rerun(scope='fragment')
-    if bc4.button('Undo atlas pt',    key=f'at_l_{scope}_unat',  disabled=n_at == 0):
-        st.session_state[at_key] = atlas_pts[:-1]; st.rerun(scope='fragment')
-
-    if n_pairs > 0:
-        pairs_df = pd.DataFrame({
-            '#':           range(1, n_pairs + 1),
-            'wf_col':      [p[0] for p in wf_pts[:n_pairs]],
-            'wf_row':      [p[1] for p in wf_pts[:n_pairs]],
-            'atlas_col':   [p[0] for p in atlas_pts[:n_pairs]],
-            'atlas_row':   [p[1] for p in atlas_pts[:n_pairs]],
-            'atlas_x_mm':  [(p[0] - ref_col_a) * atlas_res for p in atlas_pts[:n_pairs]],
-            'atlas_y_mm':  [(p[1] - ref_row_a) * atlas_res for p in atlas_pts[:n_pairs]],
-        })
-        st.dataframe(pairs_df, hide_index=True)
-
-    if n_pairs < 3:
-        st.info(f'Add at least 3 matched pairs to preview the transform ({n_pairs} so far).')
+    if n_pairs < 2:
+        st.info('Add at least 2 complete pairs to save (3+ give an error estimate).')
         return
-
-    # Build transform and render live preview
-    try:
-        from wfield import allen_transform_from_landmarks, allen_landmarks_to_image_space
-        from ..utils import transform_atlas_regions
-        import matplotlib
-        matplotlib.use('Agg')
-        import matplotlib.pyplot as plt
-
-        lm_df = pd.DataFrame({
-            'x':     [(p[0] - ref_col_a) * atlas_res for p in atlas_pts[:n_pairs]],
-            'y':     [(p[1] - ref_row_a) * atlas_res for p in atlas_pts[:n_pairs]],
-            'name':  [f'lm{i}' for i in range(n_pairs)],
-            'color': ['k'] * n_pairs,
-        })
-        lm_match_df = pd.DataFrame({
-            'x':     [p[0] for p in wf_pts[:n_pairs]],
-            'y':     [p[1] for p in wf_pts[:n_pairs]],
-            'name':  [f'lm{i}' for i in range(n_pairs)],
-            'color': ['k'] * n_pairs,
-        })
-        ref_offset = np.array([ref_col_a, ref_row_a], dtype=float)  # [x=col, y=row]
-        lm_im  = allen_landmarks_to_image_space(lm_df.copy(), ref_offset, atlas_res)
-        M_lm   = allen_transform_from_landmarks(lm_im, lm_match_df)
-        T_res  = np.array([[1/atlas_res, 0, ref_col_a],
-                            [0, 1/atlas_res, ref_row_a],
-                            [0, 0, 1]], dtype=float)
-        M_full = M_lm.params @ T_res
-        transformed = transform_atlas_regions(pd.DataFrame(atlas_row['ccf_regions']), M_full)
-
-        import io as _io
-        fig, ax = plt.subplots(figsize=(5, 5 * img_h / img_w), dpi=100, facecolor='k')
-        ax.set_facecolor('k')
-        ax.imshow(mean_proj, cmap='gray', origin='upper', aspect='auto')
-        for _, row in transformed.iterrows():
-            rgb = row.get('allen_rgb')
-            c = [v / 255 for v in rgb] if rgb is not None else 'cyan'
-            ax.plot(np.asarray(row['left_x']),  np.asarray(row['left_y']),  '-', color=c, lw=0.8)
-            ax.plot(np.asarray(row['right_x']), np.asarray(row['right_y']), '-', color=c, lw=0.8)
-        for p in wf_pts[:n_pairs]:
-            ax.plot(p[0], p[1], 'bo', markersize=8, markeredgecolor='w', markeredgewidth=1)
-        ax.set_xlim(0, img_w); ax.set_ylim(img_h, 0); ax.axis('off')
-        fig.tight_layout(pad=0.05)
-        buf = _io.BytesIO()
-        fig.savefig(buf, format='png', bbox_inches='tight', dpi=100, facecolor='k')
-        plt.close(fig)
-        buf.seek(0)
-        prev_url = 'data:image/png;base64,' + base64.b64encode(buf.read()).decode()
-        st.altair_chart(_altair_image(prev_url, img_w, img_h,
-                                      title='Transform preview', width=460),
-                        width='content')
-
-        if st.button('Save landmark transform', type='primary',
-                      key=f'at_l_{scope}_save'):
-            WidefieldAtlasTransform.insert1(dict(
-                **sel_key,
-                atlas_name=atlas_name,
-                atlas_transform_id=transform_id,
-                transform_type='landmarks',
-                landmarks=lm_df.to_dict(orient='list'),
-                landmarks_match=lm_match_df.to_dict(orient='list'),
-            ), replace=True)
-            get_existing_transforms.clear()
-            st.success(f'Saved landmark transform id={transform_id} '
-                       f'with {n_pairs} pairs.')
-            st.rerun(scope='fragment')
-
-    except Exception as exc:
-        st.error(f'Transform preview failed: {exc}')
+    if st.button(f'Save landmark transform ({n_pairs} pairs)', type='primary',
+                 key=f'{base}_save'):
+        names = [f'lm{i}' for i in range(n_pairs)]
+        WidefieldAtlasTransform.insert1(dict(
+            **sel_key,
+            atlas_name=atlas_name,
+            atlas_transform_id=transform_id,
+            transform_type='landmarks',
+            landmarks=dict(x=arr[complete, 2].tolist(), y=arr[complete, 3].tolist(),
+                           name=names, color=['k'] * n_pairs),
+            landmarks_match=dict(x=arr[complete, 0].tolist(), y=arr[complete, 1].tolist(),
+                                 name=names, color=['k'] * n_pairs),
+        ), replace=True)
+        get_existing_transforms.clear()
+        M = similarity_from_landmarks(arr[complete, 2:], arr[complete, :2])
+        err = np.linalg.norm(transform_coordinates(arr[complete, 2:], M) - arr[complete, :2], axis=1)
+        st.success(f'Saved landmark transform id={transform_id} with {n_pairs} pairs '
+                   f'(RMS {np.sqrt(np.mean(err ** 2)):.1f} px).')
 
 
 def _render_registration_check(target, warped_source, mask=None):
     """Red/cyan overlay of the target (red) and the registered source (cyan):
     well-registered vessels look grey, misregistered ones show colour fringes."""
+    from .common import _normalize_with_pct
     t = _normalize_with_pct(np.nan_to_num(target)).astype(float)
     w = _normalize_with_pct(np.nan_to_num(warped_source)).astype(float)
     if mask is not None:
         t = t * mask; w = w * mask
     rgb = np.stack([t, w, w], axis=-1).clip(0, 255).astype(np.uint8)
-    from .common import _to_base64
     return _to_base64(rgb)
 
 
-def _atlas_infer_subtab(sel_key, atlas_name, transform_id, ref_image, atlas_row,
+def _atlas_infer_subtab(sel_key, atlas_name, transform_id, ref_image, contours,
                         imaging_window, stack_ids, analysis_id,
                         WidefieldAtlasTransform, get_existing_transforms,
                         get_subject_transforms, get_mean_proj_at):
     """Infer this session's transform by registering it to another session of
     the same animal that already has one (`WidefieldAtlasTransform.infer_from_existing`)."""
-    from ..utils import warp_image, auto_brain_mask
+    from ..utils import warp_image, auto_brain_mask, build_atlas_transform
 
     subject_name = sel_key['subject_name']
     session_name = sel_key['session_name']
     dataset_name = sel_key['dataset_name']
-    scope = f'{subject_name}|{session_name}|{dataset_name}|{atlas_name}|{transform_id}'
+    scope = _manual_scope(sel_key, atlas_name, transform_id)
     result_key = f'at_i_{scope}_result'
 
     candidates = [r for r in get_subject_transforms(subject_name, atlas_name)
@@ -653,26 +612,16 @@ def _atlas_infer_subtab(sel_key, atlas_name, transform_id, ref_image, atlas_row,
     pc1, pc2, pc3 = st.columns(3)
     with pc1:
         st.caption(f"Source: {src['session_name']}")
-        srow = (WidefieldAtlasTransform & src_key).fetch1()
-        from ..utils import decompose_similarity
         Ms = (WidefieldAtlasTransform & src_key).get_transform()
-        s_scale, s_rot, s_tx, s_ty = decompose_similarity(Ms)
-        if srow['transform_type'] == 'manual':
-            url = _render_atlas_overlay(info['source_image'], atlas_row['ccf_regions'],
-                                        np.asarray(srow['reference_point']).ravel(),
-                                        srow['resolution'], srow['rotation'] or 0.,
-                                        srow['scale'] or 1., srow['ratio'] or 1.,
-                                        mirror=bool(srow.get('mirror') or 0))
-        else:
-            url = _render_img_with_landmarks(info['source_image'], [])
+        url = _render_atlas_overlay(info['source_image'], contours, Ms)
         sh, sw = info['source_image'].shape[:2]
         st.altair_chart(_altair_image(url, sw, sh, title='Source + its atlas', width=300),
                         width='content')
     with pc2:
         st.caption('This session + inferred atlas')
-        url = _render_atlas_overlay(ref_image, atlas_row['ccf_regions'], rp, row['resolution'],
-                                    row['rotation'], row['scale'], row['ratio'],
-                                    mirror=bool(row['mirror']))
+        M_inf = build_atlas_transform(rp, row['resolution'], row['rotation'], row['scale'],
+                                      row['ratio'], bool(row['mirror']))
+        url = _render_atlas_overlay(ref_image, contours, M_inf)
         st.altair_chart(_altair_image(url, img_w, img_h, title='Inferred transform', width=300),
                         width='content')
     with pc3:
@@ -691,14 +640,8 @@ def _atlas_infer_subtab(sel_key, atlas_name, transform_id, ref_image, atlas_row,
         st.rerun(scope='fragment')
     if bc2.button('Edit in Manual', key=f'at_i_{scope}_edit',
                   help='Load the inferred parameters into the Manual sliders to adjust them'):
-        mscope = scope
-        st.session_state[f'at_m_{mscope}_rx'] = float(rp[0])
-        st.session_state[f'at_m_{mscope}_ry'] = float(rp[1])
-        st.session_state[f'at_m_{mscope}_rot'] = float(row['rotation'])
-        st.session_state[f'at_m_{mscope}_scale'] = float(row['scale'])
-        st.session_state[f'at_m_{mscope}_ratio'] = float(row['ratio'])
-        st.session_state[f'at_m_{mscope}_res'] = float(row['resolution'])
-        st.session_state[f'at_m_{mscope}_mirror'] = bool(row['mirror'])
-        st.session_state[f'at_m_{mscope}_init'] = True
-        st.session_state['at_active_view'] = 'Manual'
+        _set_manual_params(scope, rx=float(rp[0]), ry=float(rp[1]), rot=float(row['rotation']),
+                           scale=float(row['scale']), ratio=float(row['ratio']),
+                           res=float(row['resolution']), mirror=bool(row['mirror']))
+        st.session_state['at_active_view_next'] = 'Manual'
         st.rerun(scope='fragment')

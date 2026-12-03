@@ -1,14 +1,13 @@
 import numpy as np
-import pandas as pd
 import streamlit as st
 
-from .common import _normalize_image, _to_base64, _tab_cache_factory, _refresh_button
+from . import image_canvas
+from .common import _tab_cache_factory, _refresh_button
 
 
 @st.fragment
 def _window_mask_tab(schema, WfieldParameters, WfieldStack):
     from ..pluginschema import ImagingWindow
-    import altair as alt
     from skimage.measure import CircleModel
 
     sel_key = st.session_state.get('wf_selected_key')
@@ -50,7 +49,11 @@ def _window_mask_tab(schema, WfieldParameters, WfieldStack):
     analysis_ids = get_stack_ids(subject_name, session_name, dataset_name)
 
     col_sel, col_win = st.columns([2, 1])
-    windowsize = col_win.number_input('Window size (mm)', value=5.0, step=0.5, min_value=0.1)
+    saved_size = existing.get('window_size') if existing else None
+    windowsize = col_win.number_input('Window size (mm)', step=0.5, min_value=0.1,
+                                      value=float(saved_size) if saved_size else 5.0,
+                                      help='Diameter of the imaging window; sets the resolution '
+                                           '(mm/px) from the fitted radius.')
 
     if analysis_ids:
         analysis_id = col_sel.selectbox('Reference image (wfield_analysis_id)', analysis_ids,
@@ -63,145 +66,44 @@ def _window_mask_tab(schema, WfieldParameters, WfieldStack):
     def get_image(subject_name, session_name, dataset_name, analysis_id):
         key = dict(subject_name=subject_name, session_name=session_name,
                    dataset_name=dataset_name, wfield_analysis_id=analysis_id)
-        mp = (WfieldStack & key).fetch1('mean_proj')
-        arr = np.squeeze(mp)
-        if arr.ndim == 3:
-            arr = arr[0]
-        return _normalize_image(arr)
+        arr = np.squeeze((WfieldStack & key).fetch1('mean_proj'))
+        return (arr[0] if arr.ndim == 3 else arr).astype(np.float32)
 
     with st.spinner('Loading image…'):
         arr = get_image(subject_name, session_name, dataset_name, int(analysis_id))
-
     h, w = arr.shape
 
+    if not image_canvas.available():
+        st.warning('Placing the window points needs Streamlit ≥ 1.51 (`st.components.v2`).')
+        return
 
+    # The points live in the browser while you edit (click, drag, right-click);
+    # it sends them here when an edit ends. Bumping the revision pushes new ones to it.
     scope    = f'{subject_name}|{session_name}|{dataset_name}'
     pts_key  = f'wf_mask_pts_{scope}'
-    last_key = f'wf_mask_last_{scope}'
+    rev_key  = f'wf_mask_rev_{scope}'
     if pts_key not in st.session_state:
-        # Pre-populate from existing DB entry so the circle is shown immediately
-        if existing and existing.get('points') is not None:
-            st.session_state[pts_key] = np.asarray(existing['points']).tolist()
-        else:
-            st.session_state[pts_key] = []
+        # start from the saved points so the circle shows at once
+        st.session_state[pts_key] = (np.asarray(existing['points'], dtype=float).tolist()
+                                     if existing and existing.get('points') is not None else [])
+        st.session_state[rev_key] = st.session_state.get(rev_key, 0) + 1
 
+    committed = image_canvas.circle_canvas(
+        key=f'wf_mask_canvas_{scope}', image_url=image_canvas.image_url(arr), img_w=w, img_h=h,
+        points=st.session_state[pts_key], rev=st.session_state[rev_key], window_mm=windowsize)
+    if committed is not None:
+        st.session_state[pts_key] = [[float(x), float(y)] for x, y in committed]
     points = st.session_state[pts_key]
 
-    # Downsample PNG for display — domain stays [0,w]×[0,h]
-    _display_size = 256
-    _scale = _display_size / max(h, w)
-    if _scale < 1.0:
-        dh, dw = max(1, int(h * _scale)), max(1, int(w * _scale))
-        display_arr = arr[::max(1, h // dh), ::max(1, w // dw)]
-    else:
-        display_arr = arr
-    # Fit circle whenever we have ≥ 3 points
     circlepar = None
     if len(points) >= 3:
         cmod = CircleModel()
-        cmod.estimate(np.array(points, dtype=float))
-        circlepar = cmod.params  # (xc, yc, r)
-
-    # Bake circle outline into display image using PIL
-    dh_actual, dw_actual = display_arr.shape
-    scale_x_d = dw_actual / w
-    scale_y_d = dh_actual / h
-    disp_rgb = np.stack([display_arr] * 3, axis=-1)
-    if circlepar is not None:
-        from PIL import Image as PILImage, ImageDraw
-        xc_d = circlepar[0] * scale_x_d
-        yc_d = circlepar[1] * scale_y_d
-        r_d = circlepar[2] * (scale_x_d + scale_y_d) / 2
-        pil_d = PILImage.fromarray(disp_rgb)
-        ImageDraw.Draw(pil_d).ellipse(
-            [xc_d - r_d, yc_d - r_d, xc_d + r_d, yc_d + r_d],
-            outline=(255, 60, 60), width=2)
-        disp_rgb = np.array(pil_d)
-    url = _to_base64(disp_rgb)
-
-
-    x_scale = alt.Scale(domain=[0, w])
-    y_scale = alt.Scale(domain=[h, 0])
-
-    img_layer = (
-        alt.Chart(pd.DataFrame([{'x': 0, 'y': 0, 'x2': w, 'y2': h, 'url': url}]))
-        .mark_image(aspect=False)
-        .encode(
-            x=alt.X('x:Q', scale=x_scale, axis=None),
-            y=alt.Y('y:Q', scale=y_scale, axis=None),
-            x2='x2:Q', y2='y2:Q', url='url:N',
-            tooltip=alt.value(None),
-        )
-    )
-
-    step = max(4, min(w, h) // 64)
-    xs, ys = np.arange(0, w, step, dtype=float), np.arange(0, h, step, dtype=float)
-    xx, yy = np.meshgrid(xs, ys)
-    grid_df = pd.DataFrame({'x': xx.ravel(), 'y': yy.ravel()})
-    click_sel = alt.selection_point(name='img_click', on='click', nearest=True,
-                                    encodings=['x', 'y'])
-    grid_layer = (
-        alt.Chart(grid_df)
-        .mark_point(opacity=0, size=step * step * 4)
-        .encode(x=alt.X('x:Q', scale=x_scale, axis=None),
-                y=alt.Y('y:Q', scale=y_scale, axis=None))
-        .add_params(click_sel)
-    )
-
-    layers = [img_layer]
-
-    if points:
-        pts_df = pd.DataFrame(points, columns=['x', 'y'])
-        layers.append(
-            alt.Chart(pts_df).mark_point(color='lime', size=80, filled=True,
-                                         strokeWidth=1.5, stroke='black').encode(
-                x=alt.X('x:Q', scale=x_scale, axis=None),
-                y=alt.Y('y:Q', scale=y_scale, axis=None),
-                tooltip=alt.value(None),
-            )
-        )
-
-    layers.append(grid_layer)
-    chart = (alt.layer(*layers)
-             .properties(width=400, height=400,
-                         title='Click the boundary of the imaging window')
-             .interactive())
-
-    event = st.altair_chart(chart, on_select='rerun', key='wf_circle_chart', width='content')
-
-    sel = (event.selection or {}).get('img_click', [])
-    if sel:
-        x_click = sel[0].get('x')
-        y_click = sel[0].get('y')
-        if x_click is not None and y_click is not None:
-            new_pt = [float(x_click), float(y_click)]
-            if new_pt != st.session_state.get(last_key):
-                st.session_state[last_key] = new_pt
-                points.append(new_pt)
-                st.session_state[pts_key] = points
-                st.rerun()
-
-
-    c1, c2, c3, c4, c5 = st.columns(5)
-
-    if c1.button('Clear all', key='wf_mask_clear'):
-        st.session_state[pts_key] = []
-        st.session_state.pop(last_key, None)
-        st.rerun()
-
-    if c2.button('Undo last', key='wf_mask_undo', disabled=len(points) == 0):
-        st.session_state[pts_key] = points[:-1]
-        st.session_state.pop(last_key, None)
-        st.rerun()
+        if cmod.estimate(np.array(points, dtype=float)):
+            circlepar = cmod.params  # (xc, yc, r)
 
     if circlepar is not None:
         xc, yc, r = circlepar
         resolution = windowsize / (2 * r) if r > 0 else None
-        c3.metric('Center (col, row)', f'({xc:.0f}, {yc:.0f})')
-        c4.metric('Radius (px)', f'{r:.1f}')
-        if resolution:
-            c5.metric('Resolution (mm/px)', f'{resolution:.4f}')
-
         if st.button('Save to ImagingWindow', type='primary', key='wf_mask_save'):
             ImagingWindow.insert1(dict(
                 **widefield_key,
@@ -211,11 +113,9 @@ def _window_mask_tab(schema, WfieldParameters, WfieldStack):
                 circle_parameters=np.array([xc, yc, r], dtype=float),
             ), replace=True)
             get_imaging_window.clear()
-            st.success(f'Saved ImagingWindow — center=({xc:.0f}, {yc:.0f}), '
-                       f'radius={r:.1f} px, resolution={resolution:.4f} mm/px.')
+            st.toast(f'Saved ImagingWindow — center=({xc:.0f}, {yc:.0f}), '
+                     f'radius={r:.1f} px, resolution={resolution:.4f} mm/px.')
             st.rerun()
-    else:
-        st.caption(f'Click at least 3 points on the window boundary ({len(points)} so far).')
 
     if existing:
         with st.expander('Delete ImagingWindow entry'):
@@ -223,6 +123,5 @@ def _window_mask_tab(schema, WfieldParameters, WfieldStack):
             if st.button('Confirm delete', type='primary', key='wf_mask_delete'):
                 (ImagingWindow & widefield_key).delete(safemode=False)
                 get_imaging_window.clear()
-                st.session_state[pts_key] = []
-                st.session_state.pop(last_key, None)
+                st.session_state.pop(pts_key, None)       # starts again from no points
                 st.rerun()

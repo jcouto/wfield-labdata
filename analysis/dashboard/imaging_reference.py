@@ -2,13 +2,13 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
+from . import image_canvas
 from .common import (_normalize_image, _to_base64, _altair_image,
                      _tab_cache_factory, _refresh_button)
 
 
 @st.fragment
 def _imaging_reference_tab(schema, WfieldParameters, WfieldStack):
-    import altair as alt
     from ..pluginschema import ImagingWindow, ImagingReference, TwoPhotonReferenceAlignment
 
     sel_key = st.session_state.get('wf_selected_key')
@@ -401,32 +401,26 @@ def _imaging_reference_tab(schema, WfieldParameters, WfieldStack):
     else:
         align_scope = f'{sel_ref_num}|{tp_row["session_name"]}|{tp_row["dataset_name"]}'
     def _set_align_state(saved, *, rw, rh):
-        """Push an alignment row (or defaults if None) into the GUI widget state."""
+        """Push an alignment row (or defaults if None) to the canvas and the FOV offset."""
+        prev = st.session_state.get('ir_p') or {}
         if saved:
-            origin = np.asarray(saved['origin']).ravel()
+            origin = np.asarray(saved['origin'], dtype=float).ravel()
             fov = (np.asarray(saved['fov_offset']).ravel()
                    if saved.get('fov_offset') is not None else (0, 0))
-            st.session_state['ir_rot']       = float(saved['rotation'])
-            st.session_state['ir_scale']     = float(saved['scale'])
-            st.session_state['ir_ratio']     = float(saved['ratio'])
-            st.session_state['ir_transpose'] = bool(saved['transpose'])
-            st.session_state['ir_ox_slider'] = int(np.clip(origin[0], 0, rw))
-            st.session_state['ir_oy_slider'] = int(np.clip(origin[1], 0, rh))
-            st.session_state['ir_fov_row']   = int(fov[0])
-            st.session_state['ir_fov_col']   = int(fov[1])
+            p = dict(ox=float(origin[0]), oy=float(origin[1]), rot=float(saved['rotation']),
+                     scale=float(saved['scale']), ratio=float(saved['ratio']),
+                     transpose=bool(saved['transpose']))
         else:
-            st.session_state['ir_rot']       = 0.0
-            st.session_state['ir_scale']     = 0.1
-            st.session_state['ir_ratio']     = 1.0
-            st.session_state['ir_transpose'] = False
-            st.session_state['ir_ox_slider'] = rw // 2
-            st.session_state['ir_oy_slider'] = rh // 2
-            st.session_state['ir_fov_row']   = 0
-            st.session_state['ir_fov_col']   = 0
+            fov = (0, 0)
+            p = dict(ox=rw / 2., oy=rh / 2., rot=0., scale=0.1, ratio=1., transpose=False)
+        p.update(alpha=prev.get('alpha', 0.5), color=prev.get('color', False))   # display only
+        st.session_state['ir_p'] = p
+        st.session_state['ir_rev'] = st.session_state.get('ir_rev', 0) + 1     # canvas takes it
+        st.session_state['ir_fov_row'] = int(fov[0])
+        st.session_state['ir_fov_col'] = int(fov[1])
 
     if st.session_state.get('ir_align_scope') != align_scope:
         st.session_state['ir_align_scope'] = align_scope
-        st.session_state.pop('ir_align_last', None)
         saved = get_saved_alignment(subject_name, sel_ref_num,
                                     tp_row['session_name'], tp_row['dataset_name'])
         _set_align_state(saved, rw=rw, rh=rh)
@@ -452,14 +446,8 @@ def _imaging_reference_tab(schema, WfieldParameters, WfieldStack):
                 src = get_saved_alignment(subject_name, s_ref, s_sess, s_dset)
                 _set_align_state(src, rw=rw, rh=rh)
                 st.session_state['ir_loaded_align'] = True
-                st.success(f'Copied parameters from {csel}.')
+                st.toast(f'Copied parameters from {csel}.')
                 st.rerun()
-
-    # Drain any pending click update into the slider keys before the widgets render
-    if 'ir_ox_pending' in st.session_state:
-        st.session_state['ir_ox_slider'] = st.session_state.pop('ir_ox_pending')
-    if 'ir_oy_pending' in st.session_state:
-        st.session_state['ir_oy_slider'] = st.session_state.pop('ir_oy_pending')
 
     # FOV offset — rows/cols dropped at the edge of the 2P segmentation output
     with st.expander('FOV offset (optional)'):
@@ -470,135 +458,20 @@ def _imaging_reference_tab(schema, WfieldParameters, WfieldStack):
     fov_offset = (np.array([fov_row_off, fov_col_off], dtype=float)
                   if (fov_row_off or fov_col_off) else None)
 
-    st.write('**Alignment parameters**')
-    ac1, ac2, ac3 = st.columns(3)
-    ac4, ac5, ac6 = st.columns(3)
-    ac7, ac8, _   = st.columns(3)
-    rotation    = ac1.slider('Rotation (°)', -180.0, 180.0, step=0.5, key='ir_rot')
-    scale       = ac2.slider('Scale (px/px)', 0.01, 1.0, step=0.005, key='ir_scale')
-    ratio       = ac3.slider('X/Y aspect ratio', 0.5, 2.0, step=0.005, key='ir_ratio')
-    origin_x    = float(ac4.slider('Origin X (col)', 0, rw, key='ir_ox_slider'))
-    origin_y    = float(ac5.slider('Origin Y (row)', 0, rh, key='ir_oy_slider'))
-    transpose   = ac6.checkbox('Transpose 2P image', key='ir_transpose')
-    alpha_blend = ac7.slider('2P overlay alpha', 0.0, 1.0, 0.5, step=0.05, key='ir_alpha')
-    color_mode  = ac8.checkbox('Color (WF=green, 2P=red)', value=False, key='ir_color_mode')
-    st.caption(
-        f'Scale: 1 2P pixel → {float(scale):.3f} ref pixels · '
-        f'X/Y aspect: {float(ratio):.3f} (1.0 = square pixels, >1 stretches x)')
-
-    # Build forward affine: fit (col, row) to ref (col, row)
-    from ..utils import build_alignment_transform, warp_image
-    from skimage.measure import find_contours
-    from PIL import Image as PILImage, ImageDraw
-    fit = fit_img.T if transpose else fit_img
-    fh, fw = fit.shape
-    M_fwd = build_alignment_transform(fw, fh, rotation, scale, ratio, origin_x, origin_y)
-    warped_mask = warp_image(np.ones_like(fit, dtype=float), M_fwd, (rh, rw))
-    warped_fit  = warp_image(fit, M_fwd, (rh, rw))
-
-    # Normalize both images
-    mask_bool = warped_mask > 0.5
-    ref_f     = _normalize_image(ref_img).astype(float)
-    fit_norm  = np.zeros((rh, rw), dtype=float)
-    if mask_bool.any():
-        lo = np.percentile(warped_fit[mask_bool], 2)
-        hi = np.percentile(warped_fit[mask_bool], 98)
-        if hi > lo:
-            fit_norm = np.clip((warped_fit - lo) / (hi - lo) * 255, 0, 255)
-
-    if color_mode:
-        # Color channels WF=green, 2P=red
-        # Alpha blends the color image against grayscale (opacity control).
-        color_r = np.zeros((rh, rw), dtype=float)
-        color_g = ref_f.copy()
-        color_b = np.zeros((rh, rw), dtype=float)
-        if mask_bool.any():
-            color_r[mask_bool] = fit_norm[mask_bool]
-        ch_r = np.clip((1.0 - alpha_blend) * ref_f + alpha_blend * color_r, 0, 255)
-        ch_g = ref_f                                   # green = WF always; same in gray and color
-        ch_b = np.clip((1.0 - alpha_blend) * ref_f,   0, 255)
-    else:
-        # Grayscale: blend ref and 2P uniformly inside FOV
-        ch = ref_f.copy()
-        if mask_bool.any():
-            ch[mask_bool] = np.clip(
-                (1.0 - alpha_blend) * ref_f[mask_bool] +
-                alpha_blend * fit_norm[mask_bool], 0, 255)
-        ch_r = ch_g = ch_b = ch
-
-    overlay_arr = np.stack([ch_r.astype(np.uint8),
-                            ch_g.astype(np.uint8),
-                            ch_b.astype(np.uint8)], axis=-1)
-    for contour in find_contours(warped_mask, 0.5):
-        pts = [(float(c[1]), float(c[0])) for c in contour]
-        if len(pts) > 1:
-            pil_ov = PILImage.fromarray(overlay_arr)
-            ImageDraw.Draw(pil_ov).line(pts + [pts[0]], fill=(255, 140, 0), width=1)
-            overlay_arr = np.array(pil_ov)
-
-    # Clickable full-reference chart + zoomed FOV panel side by side
-    ov_col1, ov_col2 = st.columns([3, 2])
-
-    url_ov = _to_base64(overlay_arr)
-    step_g = max(4, min(rw, rh) // 64)
-    xs_g, ys_g = np.arange(0, rw, step_g, dtype=float), np.arange(0, rh, step_g, dtype=float)
-    xx_g, yy_g = np.meshgrid(xs_g, ys_g)
-    xsc_ov = alt.Scale(domain=[0, rw])
-    ysc_ov = alt.Scale(domain=[rh, 0])
-    img_l_ov = (
-        alt.Chart(pd.DataFrame([{'x': 0, 'y': 0, 'x2': rw, 'y2': rh, 'url': url_ov}]))
-        .mark_image(aspect=False)
-        .encode(x=alt.X('x:Q', scale=xsc_ov, axis=None),
-                y=alt.Y('y:Q', scale=ysc_ov, axis=None),
-                x2='x2:Q', y2='y2:Q', url='url:N', tooltip=alt.value(None))
-    )
-    click_sel_ov = alt.selection_point(name='align_click', on='click',
-                                       nearest=True, encodings=['x', 'y'])
-    grid_l_ov = (
-        alt.Chart(pd.DataFrame({'x': xx_g.ravel(), 'y': yy_g.ravel()}))
-        .mark_point(opacity=0, size=step_g * step_g * 4)
-        .encode(x=alt.X('x:Q', scale=xsc_ov, axis=None),
-                y=alt.Y('y:Q', scale=ysc_ov, axis=None))
-        .add_params(click_sel_ov)
-    )
-    with ov_col1:
-        event_ov = st.altair_chart(
-            alt.layer(img_l_ov, grid_l_ov)
-            .properties(width=380, height=max(200, int(380 * rh / rw)),
-                        title='Click to set origin · orange = 2P FOV boundary')
-            .interactive(),
-            on_select='rerun', key='wf_align_chart', width='content')
-        st.caption('Click on the reference image to place the 2P origin.')
-
-    with ov_col2:
-        if mask_bool.any():
-            rs_b, cs_b = np.where(mask_bool)
-            fov_h = rs_b.max() - rs_b.min()
-            fov_w = cs_b.max() - cs_b.min()
-            pad_px = max(20, int(max(fov_h, fov_w) * 0.4))
-            r0b = max(0, rs_b.min() - pad_px)
-            r1b = min(rh, rs_b.max() + pad_px)
-            c0b = max(0, cs_b.min() - pad_px)
-            c1b = min(rw, cs_b.max() + pad_px)
-            zoom_arr = overlay_arr[r0b:r1b, c0b:c1b].copy()
-            zh, zw = zoom_arr.shape[:2]
-            st.altair_chart(
-                _altair_image(_to_base64(zoom_arr), zw, zh,
-                              title='zoomed', width=300),
-                width='content')
-        else:
-            st.caption('Move origin or adjust scale to place the FOV inside the reference.')
-
-    sel_ov = (event_ov.selection or {}).get('align_click', [])
-    if sel_ov:
-        xc_click, yc_click = sel_ov[0].get('x'), sel_ov[0].get('y')
-        if xc_click is not None and yc_click is not None:
-            new_orig = [float(xc_click), float(yc_click)]
-            if new_orig != st.session_state.get('ir_align_last'):
-                st.session_state['ir_align_last'] = new_orig
-                st.session_state['ir_ox_pending'] = int(np.clip(xc_click, 0, rw))
-                st.session_state['ir_oy_pending'] = int(np.clip(yc_click, 0, rh))
-                st.rerun()
+    # The 2P image is placed, rotated, scaled and blended in the browser; the
+    # parameters come back here when an edit ends (Save below writes them).
+    if not image_canvas.available():
+        st.warning('The alignment canvas needs Streamlit ≥ 1.51 (`st.components.v2`).')
+        return
+    st.write('**Alignment** (orange = 2P field of view)')
+    p = st.session_state['ir_p']
+    fh0, fw0 = fit_img.shape[:2]
+    committed = image_canvas.overlay_canvas(
+        key=f'ir_canvas_{align_scope}', ref_url=image_canvas.image_url(ref_img),
+        ref_w=rw, ref_h=rh, fit_url=image_canvas.image_url(fit_img), fit_w=fw0, fit_h=fh0,
+        params=p, rev=st.session_state['ir_rev'])
+    if committed:
+        p.update({k: committed[k] for k in p if committed.get(k) is not None})
 
     if st.button('Save TwoPhotonReferenceAlignment', type='primary', key='ir_2p_save'):
         try:
@@ -607,18 +480,18 @@ def _imaging_reference_tab(schema, WfieldParameters, WfieldStack):
                 ref_num=int(sel_ref_num),
                 session_name=tp_row['session_name'],
                 dataset_name=tp_row['dataset_name'],
-                rotation=float(rotation),
-                scale=float(scale),
-                transpose=bool(transpose),
-                ratio=float(ratio),
-                origin=np.array([origin_x, origin_y]),
+                rotation=float(p['rot']),
+                scale=float(p['scale']),
+                transpose=bool(p['transpose']),
+                ratio=float(p['ratio']),
+                origin=np.array([p['ox'], p['oy']], dtype=float),
                 fov_offset=fov_offset,
             ), replace=True)
             get_2p_alignments.clear()
             get_saved_alignment.clear()
             st.session_state['ir_loaded_align'] = True
-            st.success(f"Saved alignment: {tp_row['session_name']}/{tp_row['dataset_name']}"
-                       f" → ref_num={sel_ref_num}")
+            st.toast(f"Saved alignment: {tp_row['session_name']}/{tp_row['dataset_name']}"
+                     f" → ref_num={sel_ref_num}")
             st.rerun()
         except Exception as exc:
             st.error(str(exc))

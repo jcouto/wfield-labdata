@@ -263,7 +263,7 @@ What goes where: every cids component is a `ROI` (its footprint), and `Selection
 
 ## Imaging window
 
-`ImagingWindow` stores the cranial-window geometry for a widefield recording: the fitted circle (`circle_parameters` = `[col, row, radius]` in pixels), the points sampled around it, the window size (mm) and resolution (mm/pixel). Create it interactively in the dashboard **Window mask** tab.
+`ImagingWindow` stores the cranial-window geometry for a widefield recording: the fitted circle (`circle_parameters` = `[col, row, radius]` in pixels), the points sampled around it, the window size (mm) and resolution (mm/pixel). Create it interactively in the dashboard **Window mask** tab: click points on the edge of the window and the fitted circle and resolution update as you click; drag a point to move it, right-click to remove it, then **Save to ImagingWindow**.
 
 **`apply_window_mask(image=None)`** builds the circular mask from `circle_parameters` and returns a `float` copy of the input with everything **outside** the window set to `NaN`. When no image is passed it falls back to the mean projection of the session's `WfieldStack` (lowest `wfield_analysis_id`). The spatial axes are auto-detected, so it accepts a single image, a colour image, or a movie:
 
@@ -403,7 +403,25 @@ xfm.plot_regions(ax=ax)
 xfm.plot_regions(ax=ax, acronyms=['VISp', 'RSPv'])
 ```
 
-The dashboard **Atlas Alignment** tab provides an interactive GUI for both modes, with live preview, registering the widefield session selected in the Sessions tab (using its `WfieldStack` mean projection or a `WidefieldResponse` map as the backdrop). The manual mode includes a **Mirror X** toggle for recordings acquired with a flipped (mirror-image) field of view.
+The dashboard **Atlas Alignment** tab provides an interactive GUI for both modes, registering the widefield session selected in the Sessions tab (using its `WfieldStack` mean projection or a `WidefieldResponse` map as the backdrop). The alignment runs in the browser, so the atlas follows the mouse: in **Manual** drag (or click) the bregma cross and move the sliders; in **Landmarks** click a point on the image and its match on the atlas, drag points to move them and right-click to remove one. Scroll to zoom and drag to pan in both. **Save** writes the row. The manual mode includes a **Mirror X** toggle for recordings acquired with a flipped (mirror-image) field of view. It needs Streamlit ≥ 1.51.
+
+#### Aligning in napari
+
+`align_atlas_napari` opens the session in napari — the `WfieldStack` mean projections, `WidefieldResponse` projections and `Widefield` projections as layers — with the atlas contours on top, and saves to `WidefieldAtlasTransform`:
+
+```python
+# IPython: run %gui qt first to keep the prompt; from a script the call blocks until the window closes
+aligner = pwfield.align_atlas_napari(widefield_key)          # loads the latest saved transform, if any
+aligner = pwfield.align_atlas_napari(widefield_key, atlas_name='dorsal_cortex', atlas_transform_id=1)
+aligner.transform                                            # current 3x3, atlas mm -> widefield px
+```
+
+- **manual** — drag the red cross to bregma; resolution, rotation, scale, x/y ratio and mirror are in the dock (sliders follow the mouse; the spin boxes take exact values).
+- **landmarks** — drag the yellow pins (wfield's OB / RSP landmarks to start) to where they belong on the image; the atlas follows a least-squares similarity fit, and the dock shows the RMS and worst pin. The points `+` tool adds a pin at the atlas location under it (then drag it), the `x` tool deletes pins.
+
+Switching mode keeps the current alignment. **Save to WidefieldAtlasTransform** writes the `atlas_transform_id` in the dock (`'manual'` or `'landmarks'` row, the same as the dashboard). `napari_alignment.AtlasAligner` does the same for any image without the database.
+
+The dashboard's **Open in napari** button (Atlas Alignment tab) does this for the selected session, atlas and `atlas_transform_id`. napari runs in its own process on the computer running the dashboard, in the dashboard's labdata project, and the tab reloads each transform napari saves. From your own code, `pwfield.napari_alignment.launch_napari_aligner(key, ...)` starts it the same way, without blocking.
 
 | Field | Description |
 |---|---|
@@ -443,7 +461,7 @@ The dashboard **Imaging Reference** tab creates these from any `WfieldStack` mea
 
 ### TwoPhotonReferenceAlignment
 
-Stores the transform mapping a `TwoPhoton` dataset into an `ImagingReference` image. Build it interactively in the **Imaging Reference** tab: pick the reference and a 2P image source — either a raw file from `Dataset.DataFiles` or a **`CellSegmentation` projection** (mean / max / correlation) — then adjust rotation, scale, X/Y ratio, transpose, and origin until the FOV overlay lines up, and save.
+Stores the transform mapping a `TwoPhoton` dataset into an `ImagingReference` image. Build it interactively in the **Imaging Reference** tab: pick the reference and a 2P image source — either a raw file from `Dataset.DataFiles` or a **`CellSegmentation` projection** (mean / max / correlation) — then line the 2P image up on the reference and save. The overlay is drawn in the browser, so it follows the mouse: click to centre the 2P image, drag it to move it, drag its round handle to rotate and its square handle to scale, or type the values (rotation, scale, X/Y ratio, transpose, origin). Opacity and a colour mode (widefield green, 2P red) help to judge the fit.
 
 When you reselect a `CellSegmentation` entry that already has a saved alignment, the sliders are repopulated from the stored transform. An optional **FOV offset** accounts for rows/columns dropped at the edge of the segmentation output relative to the raw 2P frame.
 

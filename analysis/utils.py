@@ -7,6 +7,9 @@ __all__ = [
     'transform_coordinates',
     'inverse_transform_coordinates',
     'transform_atlas_regions',
+    'atlas_contours',
+    'similarity_from_landmarks',
+    'atlas_params_from_matrix',
     'similarity_matrix',
     'decompose_similarity',
     'circle_mask',
@@ -185,6 +188,99 @@ def transform_atlas_regions(ccf_regions, M_fwd):
             center_px = transform_coordinates(center, M_fwd)
             result.at[i, f'{side}_center'] = center_px[0].tolist()
     return result
+
+
+def atlas_contours(ccf_regions):
+    """Region contours of a WidefieldAtlas as plain arrays (atlas mm, bregma = origin).
+
+    Faster to transform repeatedly than ``transform_atlas_regions`` (no
+    DataFrame round trip): apply a transform with ``transform_coordinates``.
+
+    Parameters
+    ----------
+    ccf_regions : dict or DataFrame
+        ``WidefieldAtlas.ccf_regions``.
+
+    Returns
+    -------
+    list of dict
+        One per region and hemisphere: ``acronym``, ``side`` ('left'/'right'),
+        ``xy`` ((N, 2) float array, mm) and ``rgb`` ((r, g, b) 0-255, or None).
+    """
+    import pandas as pd
+    regions = pd.DataFrame(ccf_regions)
+    out = []
+    for _, row in regions.iterrows():
+        rgb = row.get('allen_rgb')
+        try:
+            rgb = tuple(int(c) for c in np.asarray(rgb).ravel()[:3])
+            rgb = rgb if len(rgb) == 3 else None
+        except (TypeError, ValueError):
+            rgb = None
+        for side in ('left', 'right'):
+            x = np.asarray(row[f'{side}_x'], dtype=float).ravel()
+            y = np.asarray(row[f'{side}_y'], dtype=float).ravel()
+            if len(x) < 2:
+                continue
+            out.append(dict(acronym=row['acronym'], side=side,
+                            xy=np.column_stack([x, y]), rgb=rgb))
+    return out
+
+
+def similarity_from_landmarks(atlas_xy, image_xy):
+    """Least-squares similarity mapping atlas mm to widefield pixels from landmark pairs.
+
+    The same transform a ``'landmarks'`` WidefieldAtlasTransform stores (wfield's
+    ``allen_transform_from_landmarks`` fits the similarity in atlas-projection
+    pixels, which only rescales and shifts the atlas coordinates, so the composed
+    mm -> px mapping is identical). It has no reflection: use a manual transform
+    with ``mirror`` for mirrored setups.
+
+    Parameters
+    ----------
+    atlas_xy : (N, 2) array
+        Landmarks in atlas mm (x, y), bregma at the origin.
+    image_xy : (N, 2) array
+        Matching widefield pixels (col, row). N >= 2.
+
+    Returns
+    -------
+    M : ndarray, shape (3, 3)
+    """
+    from skimage.transform import SimilarityTransform
+    src = np.asarray(atlas_xy, dtype=float).reshape(-1, 2)
+    dst = np.asarray(image_xy, dtype=float).reshape(-1, 2)
+    if len(src) != len(dst) or len(src) < 2:
+        raise ValueError('Need at least 2 landmark pairs.')
+    tf = SimilarityTransform()
+    if not tf.estimate(src, dst) or not np.all(np.isfinite(tf.params)):
+        raise ValueError('Landmarks are degenerate (repeated or coincident points).')
+    return np.asarray(tf.params, dtype=float)
+
+
+def atlas_params_from_matrix(M, resolution):
+    """Manual-transform parameters reproducing an atlas mm -> px matrix.
+
+    Inverse of ``build_atlas_transform`` for a given ``resolution`` (exact for any
+    matrix without shear, e.g. a landmark similarity): bregma is where the atlas
+    origin lands, ``mirror`` is a negative determinant, and the overall size goes
+    into ``scale`` relative to ``resolution``.
+
+    Returns
+    -------
+    dict with ``reference_point`` ([col, row]), ``resolution``, ``rotation``,
+    ``scale``, ``ratio`` and ``mirror``.
+    """
+    M = np.asarray(M, dtype=float)
+    A = M[:2, :2]
+    ex, ey = A[:, 0], A[:, 1]           # where the atlas x and y unit vectors go
+    sx, sy = float(np.hypot(*ex)), float(np.hypot(*ey))
+    return dict(reference_point=[float(M[0, 2]), float(M[1, 2])],
+                resolution=float(resolution),
+                rotation=float(np.degrees(np.arctan2(-ey[0], ey[1]))),
+                scale=sy * float(resolution),
+                ratio=sx / sy,
+                mirror=bool(np.linalg.det(A) < 0))
 
 
 # ---------------------------------------------------------------------------
