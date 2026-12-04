@@ -270,6 +270,16 @@ def _imaging_reference_tab(schema, WfieldParameters, WfieldStack):
             return []
 
     @cache
+    def get_seg_dims(subject_name, session_name, dataset_name):
+        try:
+            from labdata.schema import CellSegmentation
+            dims = (CellSegmentation.Plane & dict(subject_name=subject_name, session_name=session_name,
+                                                  dataset_name=dataset_name)).fetch('dims')
+            return sorted({(int(d[0]), int(d[1])) for d in dims if d is not None})
+        except Exception:
+            return []
+
+    @cache
     def get_cell_seg_proj_list(subject_name, session_name, dataset_name, parameter_set_num):
         try:
             from labdata.schema import CellSegmentation
@@ -291,7 +301,8 @@ def _imaging_reference_tab(schema, WfieldParameters, WfieldStack):
             (CellSegmentation.Projection & key).fetch1('proj_im')
         )).astype(np.float32)
 
-    src_type = st.radio('Image source', ['File from DataFiles', 'CellSegmentation projection'],
+    src_type = st.radio('Image source', ['File from DataFiles', 'CellSegmentation projection',
+                                         'Upload an image'],
                         horizontal=True, key='ir_src_type')
 
     if src_type == 'File from DataFiles':
@@ -332,6 +343,42 @@ def _imaging_reference_tab(schema, WfieldParameters, WfieldStack):
             fit_img = raw_img
 
         st.caption(f'2P image: {raw_img.shape}  →  using {fit_img.shape[0]} rows × {fit_img.shape[1]} cols')
+
+    elif src_type == 'Upload an image':   # any image of this field, e.g. a snapshot of the surface vessels
+        up = st.file_uploader('Image file (tif, png, jpg or npy)',
+                              type=['tif', 'tiff', 'png', 'jpg', 'jpeg', 'npy'], key='ir_upload')
+        if up is None:
+            st.caption('Upload an image of this field, e.g. a snapshot of the surface vessels.')
+            return
+        ukey = f'ir_up_{up.name}_{up.size}'
+        if ukey not in st.session_state:
+            import io
+            data = io.BytesIO(up.getvalue())
+            name = up.name.lower()
+            try:
+                if name.endswith(('.tif', '.tiff')):
+                    import tifffile
+                    arr = tifffile.imread(data)
+                elif name.endswith('.npy'):
+                    arr = np.load(data)
+                else:
+                    from PIL import Image as PILImage
+                    arr = np.array(PILImage.open(data).convert('L'))
+            except Exception as exc:
+                st.error(f'Could not read {up.name}: {exc}')
+                return
+            st.session_state[ukey] = np.squeeze(arr).astype(np.float32)
+        raw_img = st.session_state[ukey]
+        if raw_img.ndim > 2:
+            ax = int(np.argmin(raw_img.shape))
+            opts = ['average'] + list(range(raw_img.shape[ax]))
+            pick = st.selectbox(f'Frame / channel (axis {ax}, {raw_img.shape[ax]} available)', opts,
+                                key='ir_up_frame')
+            fit_img = raw_img.mean(ax) if pick == 'average' else np.take(raw_img, pick, axis=ax)
+        else:
+            fit_img = raw_img
+        st.caption(f'Uploaded image {up.name}: {raw_img.shape}  →  using {fit_img.shape[0]} rows × '
+                   f'{fit_img.shape[1]} cols')
 
     else:  # CellSegmentation projection
         cs_entries = get_cell_seg_entries(subject_name, tp_row['session_name'],
@@ -470,19 +517,36 @@ def _imaging_reference_tab(schema, WfieldParameters, WfieldStack):
                                   value=priors is None, disabled=priors is None, key='ir_auto_canvas')
         rot_range = ac2.number_input('Rotation range (± degrees)', min_value=1.5, max_value=45.,
                                      value=12., step=1.5, key='ir_auto_rotrange')
+        img_opts = {'The image on the canvas': None}
         if src_type == 'CellSegmentation projection':
-            st.caption(f'Matches the mean of all planes of the "{sel_proj}" projection; each plane is '
-                       'also matched on its own and they must agree.')
+            for pn in proj_names:
+                img_opts[f'"{pn}" projection, average of all planes'] = pn
+        default_img = next((i for i, v in enumerate(img_opts.values()) if v == 'mean'), 0)
+        img_choice = st.selectbox('Image to match', list(img_opts), index=default_img, key='ir_auto_img')
+        match_proj = img_opts[img_choice]
+        if match_proj is None:
+            st.caption('Matches the image on the canvas as one image (no per-plane check).')
         else:
-            st.caption('Matches the selected file as one image (no per-plane check).')
+            st.caption('Each plane is also matched on its own; they must agree for a confident match.')
+        wide = st.checkbox('Wide scale search (−35/+50 % instead of −20/+25 %)', key='ir_auto_wide',
+                           help='The scale prior assumes the image covers the 2P field at the zoom of this '
+                                'dataset. For an image at another zoom, place it roughly on the canvas and '
+                                'use the canvas as the prior.')
+        seg_dims = get_seg_dims(subject_name, tp_row['session_name'], tp_row['dataset_name'])
+        if match_proj is None and seg_dims and tuple(fit_img.shape[:2]) not in seg_dims:
+            st.warning(f'This image is {fit_img.shape[0]} × {fit_img.shape[1]} px but the segmentation is '
+                       + ' / '.join(f'{h} × {w}' for h, w in seg_dims) + ' px. CellSegmentationAtlas applies the '
+                       'saved alignment to the segmentation, so it only places cells correctly when both images '
+                       'cover the same field at the same pixel size (otherwise set a FOV offset or match a '
+                       'projection).')
         if st.button('Find match', key='ir_auto_btn', type='primary'):
             planes, pset = [fit_img], None
-            if src_type == 'CellSegmentation projection':
+            if match_proj is not None:
                 try:
                     planes, pset = load_field_planes(
                         dict(subject_name=subject_name, session_name=tp_row['session_name'],
                              dataset_name=tp_row['dataset_name']),
-                        cs_row['parameter_set_num'], sel_proj)
+                        cs_row['parameter_set_num'], match_proj)
                     if any(pl.shape != fit_img.shape for pl in planes):
                         planes = [fit_img]
                 except Exception as exc:
@@ -498,7 +562,8 @@ def _imaging_reference_tab(schema, WfieldParameters, WfieldStack):
                         dict(subject_name=subject_name, session_name=tp_row['session_name'],
                              dataset_name=tp_row['dataset_name']),
                         ref_num=sel_ref_num, planes=planes, parameter_set_num=pset,
-                        priors=None if use_canvas else priors, rotation_range=float(rot_range), **over)
+                        priors=None if use_canvas else priors, rotation_range=float(rot_range),
+                        **(dict(scale_range=(0.65, 1.5)) if wide else {}), **over)
             except Exception as exc:
                 st.error(f'Automatic match failed: {exc}')
             if res is not None:
