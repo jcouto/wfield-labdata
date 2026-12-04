@@ -557,6 +557,11 @@ def _atlas_infer_subtab(sel_key, atlas_name, transform_id, ref_image, contours,
                                      '>1 = this session is zoomed in.')
         max_ang = oc2.slider('Rotation search (±°)', 5, 90, 25, step=5, key=f'at_i_{scope}_ang')
         n_starts = oc3.number_input('Starts refined', 1, 10, 3, key=f'at_i_{scope}_starts')
+        windows_only = st.checkbox('No image registration: carry the transform through the two imaging windows only',
+                                   value=False, key=f'at_i_{scope}_windows',
+                                   help='When the images cannot be matched (e.g. the surface changed after an injection): '
+                                        'scale from the two window radii, shift from the two centres, no rotation. Both '
+                                        'sessions need a drawn ImagingWindow. Adjust the rotation in the Manual tab afterwards.')
         force_auto = st.checkbox('Ignore ImagingWindow masks (use automatic brain masks)',
                                  value=False, key=f'at_i_{scope}_auto',
                                  help='By default the ImagingWindow circle of each session '
@@ -571,11 +576,12 @@ def _atlas_infer_subtab(sel_key, atlas_name, transform_id, ref_image, contours,
             try:
                 target_image = get_mean_proj_at(subject_name, session_name, dataset_name,
                                                 int(analysis_id))
-                kw = dict(target_image=target_image,
-                          scales=np.geomspace(s_lo, s_hi, max(5, int(np.log(s_hi / s_lo) / np.log(1.05)) + 1)),
-                          angles=np.arange(-max_ang, max_ang + 0.1, 2.5),
-                          n_starts=int(n_starts))
-                if force_auto:
+                kw = dict(target_image=target_image, method='windows' if windows_only else 'registration')
+                if not windows_only:
+                    kw.update(scales=np.geomspace(s_lo, s_hi, max(5, int(np.log(s_hi / s_lo) / np.log(1.05)) + 1)),
+                              angles=np.arange(-max_ang, max_ang + 0.1, 2.5),
+                              n_starts=int(n_starts))
+                if force_auto and not windows_only:
                     src_img = WidefieldAtlasTransform._registration_image(src_key)[0]
                     kw.update(source_image=src_img, source_mask=auto_brain_mask(src_img),
                               target_mask=auto_brain_mask(target_image))
@@ -597,6 +603,13 @@ def _atlas_infer_subtab(sel_key, atlas_name, transform_id, ref_image, contours,
               help='Masked normalised cross-correlation of the high-passed images. '
                    'Above ~0.5 is a confident match for same-magnification sessions; '
                    'below ~0.3 inspect the overlay carefully.')
+    if info['ncc'] < 0.3:
+        st.warning('Low match score: the two images may not share enough vessel pattern (e.g. after an injection). '
+                   'Check the overlay; if it is wrong, use "carry through the imaging windows" and set the rotation in '
+                   'the Manual tab, or the Landmarks tool.')
+    if info.get('method') == 'windows':
+        st.info('Transform carried through the two imaging windows only (no image registration, rotation 0): '
+                'set the rotation by eye in the Manual tab.')
     m2.metric('Scale (source → this)', f"{info['scale']:.3f}")
     m3.metric('Rotation (°)', f"{info['rotation']:.2f}")
     m4.metric('Shift (px)', f"{info['translation'][0]:.1f}, {info['translation'][1]:.1f}")

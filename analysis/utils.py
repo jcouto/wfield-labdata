@@ -322,12 +322,15 @@ def circle_mask(shape, circle):
 
 
 def auto_brain_mask(image, smooth_frac=0.01, erode_frac=0.03):
-    """Rough mask of the illuminated window: Otsu threshold on a smoothed image,
+    """Rough mask of the illuminated window: Otsu threshold on a smoothed image
+    (capped at a robust ceiling so a bright spot does not become the mask),
     largest connected component, eroded so the window edge is left out."""
     from scipy.ndimage import gaussian_filter, binary_erosion, label
     from skimage.filters import threshold_otsu
     img = np.nan_to_num(np.asarray(image, dtype=float))
     size = max(img.shape)
+    # a very bright spot (an injection site) would become the whole mask: cap the image at a robust ceiling first
+    img = np.minimum(img, 3. * np.median(img[img > 0]) if (img > 0).any() else img.max())
     sm = gaussian_filter(img, max(1., smooth_frac * size))
     mask = sm > threshold_otsu(sm)
     lab, n = label(mask)
@@ -339,15 +342,32 @@ def auto_brain_mask(image, smooth_frac=0.01, erode_frac=0.03):
     return binary_erosion(mask, iterations=it)
 
 
-def _prepare_for_registration(image, mask=None, sigma_frac=0.03):
+def _prepare_for_registration(image, mask=None, sigma_frac=0.03, exclude_saturated=True,
+                              saturation_ratio=3., saturation_margin_frac=0.03):
     """High-pass filter (keeps the vessel pattern, drops illumination), restrict
     to ``mask`` with normalised convolution so the mask edge does not bleed in,
-    and standardise. Returns ``(prepared, mask)``."""
-    from scipy.ndimage import gaussian_filter
+    and standardise. Returns ``(prepared, mask)``.
+
+    With ``exclude_saturated`` the pixels far brighter than the bulk of the
+    window (more than ``saturation_ratio`` times the median of the masked
+    pixels), grown by
+    ``saturation_margin_frac`` of the image size, are dropped from the mask: a
+    saturated spot and its glow (an injection site, a reflection) otherwise
+    dominate the high-pass image and pull the registration onto themselves.
+    """
+    from scipy.ndimage import gaussian_filter, binary_dilation
     img = np.asarray(image, dtype=float)
     finite = np.isfinite(img)
     img = np.where(finite, img, 0.)
     mask = finite if mask is None else (np.asarray(mask, bool) & finite)
+    if exclude_saturated and mask.any():
+        # a saturated spot and its glow: far above the bulk of the window (robust z-score on the masked pixels),
+        # or at the image maximum; only a real spot counts, a few bright pixels in a normal image are kept
+        # the illumination peak of a normal window is well under 2x its median; an injection site is 10x
+        sat = mask & (img > saturation_ratio * np.nanmedian(img[mask]))
+        if sat.sum() > 0.001 * mask.sum():
+            it = max(1, int(saturation_margin_frac * max(img.shape)))
+            mask = mask & ~binary_dilation(sat, iterations=it)
     m = mask.astype(float)
     sigma = sigma_frac * max(img.shape)
     background = gaussian_filter(img * m, sigma) / (gaussian_filter(m, sigma) + 1e-9)
@@ -390,7 +410,8 @@ def _registration_score(M, src, src_mask, dst, dst_mask):
 
 def register_similarity(src, dst, src_mask=None, dst_mask=None, init=None,
                         scales=None, angles=None, coarse_size=128,
-                        refine_levels=(4, 2, 1), n_starts=3, verbose=False):
+                        refine_levels=(4, 2, 1), n_starts=3, exclude_saturated=True,
+                        verbose=False):
     """Estimate the similarity transform mapping pixels of ``src`` onto ``dst``.
 
     Intended for two widefield images of the same cranial window taken on
@@ -418,6 +439,9 @@ def register_similarity(src, dst, src_mask=None, dst_mask=None, init=None,
         Downsampling factors for the pyramid refinement, coarse to fine.
     n_starts : int
         Number of distinct coarse candidates to refine.
+    exclude_saturated : bool
+        Drop saturated spots (injection sites, reflections) from the masks
+        before registering; see `_prepare_for_registration`.
 
     Returns
     -------
@@ -430,8 +454,8 @@ def register_similarity(src, dst, src_mask=None, dst_mask=None, init=None,
     from skimage.registration import phase_cross_correlation
     from scipy.optimize import minimize
 
-    src_p, src_m = _prepare_for_registration(src, src_mask)
-    dst_p, dst_m = _prepare_for_registration(dst, dst_mask)
+    src_p, src_m = _prepare_for_registration(src, src_mask, exclude_saturated=exclude_saturated)
+    dst_p, dst_m = _prepare_for_registration(dst, dst_mask, exclude_saturated=exclude_saturated)
 
     if scales is None:
         if init is not None:
@@ -450,6 +474,9 @@ def register_similarity(src, dst, src_mask=None, dst_mask=None, init=None,
     src_c = np.array([(src_p.shape[1] - 1) / 2, (src_p.shape[0] - 1) / 2])
     dst_c = np.array([(dst_p.shape[1] - 1) / 2, (dst_p.shape[0] - 1) / 2])
     candidates = []     # (score, M_fullres)
+    if init is not None:
+        M_lo = Dd @ np.asarray(init, float) @ Ds_inv
+        candidates.append((_registration_score(M_lo, s_lo, sm_lo, d_lo, dm_lo), np.asarray(init, float)))
     for s in scales:
         for a in angles:
             M0 = similarity_matrix(s, a, 0., 0.)

@@ -1026,7 +1026,8 @@ class WidefieldAtlasTransform(dj.Manual):
         defaults to the ImagingWindow circle of the same dataset, else of any
         dataset in the same session (windows are shared within a session), else
         a data-driven mask of the illuminated window (`auto_brain_mask`).
-        Returns ``(image, mask, mask_source)``.
+        Returns ``(image, mask, mask_source, circle)`` with the window circle
+        ``(xc, yc, r)`` or None.
         """
         from .utils import circle_mask, auto_brain_mask
         wkey = dict(subject_name=key['subject_name'], session_name=key['session_name'],
@@ -1043,20 +1044,21 @@ class WidefieldAtlasTransform(dj.Manual):
         if image.ndim == 3:
             image = image[0]
         if mask is not None:
-            return image, np.asarray(mask, bool), 'given'
+            return image, np.asarray(mask, bool), 'given', None
         for restr, src in ((wkey, 'window'),
                            (dict(subject_name=wkey['subject_name'],
                                  session_name=wkey['session_name']), 'window (other dataset)')):
             rows = (ImagingWindow & restr).fetch('circle_parameters', 'dataset_name', as_dict=True)
+            rows = [r for r in rows if r['circle_parameters'] is not None]
             if rows:
                 circle = np.asarray(rows[0]['circle_parameters'], dtype=float).ravel()
-                return image, circle_mask(image.shape, circle), src
-        return image, auto_brain_mask(image), 'auto'
+                return image, circle_mask(image.shape, circle), src, circle
+        return image, auto_brain_mask(image), 'auto', None
 
     def infer_from_existing(self, target_key, source=None, atlas_transform_id=None,
                             target_image=None, source_image=None,
                             target_mask=None, source_mask=None, insert=False,
-                            **registration_kwargs):
+                            method='registration', **registration_kwargs):
         """Infer the atlas transform of another widefield session of the same
         animal by registering its image to the session of an existing transform.
 
@@ -1085,8 +1087,17 @@ class WidefieldAtlasTransform(dj.Manual):
             Pixels to use (default: ImagingWindow circle, else an automatic mask).
         insert : bool
             Insert the new row (``replace=True``). Default False: only return it.
+        method : {'registration', 'windows'}
+            ``'registration'`` matches the two images (default). ``'windows'``
+            skips the images and carries the transform through the two drawn
+            ImagingWindow circles only (scale from the radii, shift from the
+            centres, no rotation): the fallback when the images cannot be
+            matched, e.g. after an injection changed the surface; adjust the
+            rotation by hand afterwards.
         **registration_kwargs
-            Forwarded to `register_similarity` (e.g. ``scales``, ``angles``).
+            Forwarded to `register_similarity` (e.g. ``scales``, ``angles``,
+            ``exclude_saturated``). When both sessions have an ImagingWindow
+            circle and no ``init`` is given, the circles seed the search.
 
         Returns
         -------
@@ -1120,9 +1131,28 @@ class WidefieldAtlasTransform(dj.Manual):
             raise ValueError('Source and target must be sessions of the same subject '
                              f"({src_key['subject_name']} vs {target_key['subject_name']}).")
 
-        src_img, src_m, src_msrc = self._registration_image(src_key, source_image, source_mask)
-        dst_img, dst_m, dst_msrc = self._registration_image(target_key, target_image, target_mask)
-        S, reg = register_similarity(src_img, dst_img, src_m, dst_m, **registration_kwargs)
+        src_img, src_m, src_msrc, src_circle = self._registration_image(src_key, source_image, source_mask)
+        dst_img, dst_m, dst_msrc, dst_circle = self._registration_image(target_key, target_image, target_mask)
+        from .utils import similarity_matrix, _prepare_for_registration, _registration_score
+        S_windows = None
+        if src_circle is not None and dst_circle is not None:
+            # both sessions have a drawn window: its centre and radius give the scale and shift
+            # (the window does not rotate much between days)
+            s0 = float(dst_circle[2] / src_circle[2])
+            S_windows = similarity_matrix(s0, 0., dst_circle[0] - s0 * src_circle[0],
+                                          dst_circle[1] - s0 * src_circle[1])
+        if method == 'windows':
+            if S_windows is None:
+                raise ValueError("method='windows' needs an ImagingWindow circle for both sessions.")
+            S = S_windows
+            sp, smm = _prepare_for_registration(src_img, src_m)
+            dp, dmm = _prepare_for_registration(dst_img, dst_m)
+            reg = dict(ncc=_registration_score(S, sp, smm, dp, dmm), scale=s0, rotation=0.,
+                       translation=(float(S[0, 2]), float(S[1, 2])), candidates=[])
+        else:
+            if 'init' not in registration_kwargs and S_windows is not None:
+                registration_kwargs['init'] = S_windows      # seeds the search; the scale grid is centred on it
+            S, reg = register_similarity(src_img, dst_img, src_m, dst_m, **registration_kwargs)
 
         M_src = np.asarray(src.get_transform(), dtype=float)
         M_new = S @ M_src
@@ -1161,7 +1191,7 @@ class WidefieldAtlasTransform(dj.Manual):
                    mirror=int(mirror),
                    transform_matrix=M_new,
                    transform_matrix_inverse=np.linalg.inv(M_new))
-        info = dict(reg, matrix=S, source_key=dict(src_key, atlas_name=src_row['atlas_name'],
+        info = dict(reg, matrix=S, method=method, source_key=dict(src_key, atlas_name=src_row['atlas_name'],
                                                       atlas_transform_id=src_row['atlas_transform_id']),
                     source_image=src_img, source_mask=src_m, source_mask_from=src_msrc,
                     target_image=dst_img, target_mask=dst_m, target_mask_from=dst_msrc)

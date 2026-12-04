@@ -444,6 +444,98 @@ def _imaging_reference_tab(schema, WfieldParameters, WfieldStack):
                 st.toast(f'Copied parameters from {csel}.')
                 st.rerun()
 
+    # Automatic match: vessel registration of the 2P image on the reference (analysis.twophoton_registration).
+    # The result goes onto the canvas only; check the overlay and save with the button below.
+    def _push_params(rotation, scale, transpose, ratio, ox, oy):
+        p_ = st.session_state['ir_p']
+        p_.update(ox=float(ox), oy=float(oy), rot=float(rotation), scale=float(scale),
+                  transpose=bool(transpose), ratio=float(ratio))
+        st.session_state['ir_rev'] = st.session_state.get('ir_rev', 0) + 1     # canvas takes it
+
+    with st.expander('Automatic match (vessel registration)'):
+        from ..twophoton_registration import (match_twophoton_alignment, twophoton_alignment_priors,
+                                              load_field_planes, MARGIN_CONFIDENT)
+        priors = twophoton_alignment_priors(subject_name, tp_row['session_name'], sel_ref_num)
+        if priors:
+            st.caption(f"Priors from {priors['n_fields']} other aligned field(s) of {subject_name}: "
+                       f"rotation {priors['rotation']:.1f}°, transpose {int(priors['transpose'])}, "
+                       f"ratio {priors['ratio']:.2f}; scale = nominal (um_per_pixel) × "
+                       + (f"{priors['scale_ratio']:.2f}" if priors.get('scale_ratio') else 'the median scale')
+                       + '. The search covers ± the rotation range and −20/+25 % of the scale.')
+        else:
+            st.caption(f'{subject_name} has no other aligned field on this reference: the current canvas '
+                       'rotation, scale and transpose are the prior, so place the field roughly first.')
+        ac1, ac2 = st.columns(2)
+        use_canvas = ac1.checkbox('Use the canvas rotation / scale / transpose as the prior',
+                                  value=priors is None, disabled=priors is None, key='ir_auto_canvas')
+        rot_range = ac2.number_input('Rotation range (± degrees)', min_value=1.5, max_value=45.,
+                                     value=12., step=1.5, key='ir_auto_rotrange')
+        if src_type == 'CellSegmentation projection':
+            st.caption(f'Matches the mean of all planes of the "{sel_proj}" projection; each plane is '
+                       'also matched on its own and they must agree.')
+        else:
+            st.caption('Matches the selected file as one image (no per-plane check).')
+        if st.button('Find match', key='ir_auto_btn', type='primary'):
+            planes, pset = [fit_img], None
+            if src_type == 'CellSegmentation projection':
+                try:
+                    planes, pset = load_field_planes(
+                        dict(subject_name=subject_name, session_name=tp_row['session_name'],
+                             dataset_name=tp_row['dataset_name']),
+                        cs_row['parameter_set_num'], sel_proj)
+                    if any(pl.shape != fit_img.shape for pl in planes):
+                        planes = [fit_img]
+                except Exception as exc:
+                    st.warning(f'Could not load all planes ({exc}); matching the shown image only.')
+                    planes = [fit_img]
+            p0 = st.session_state['ir_p']
+            over = (dict(rotation=p0['rot'], scale=p0['scale'], transpose=p0['transpose'], ratio=p0['ratio'])
+                    if use_canvas or priors is None else {})
+            res = None
+            try:
+                with st.spinner('Matching vessels (about 40 s)…'):
+                    res = match_twophoton_alignment(
+                        dict(subject_name=subject_name, session_name=tp_row['session_name'],
+                             dataset_name=tp_row['dataset_name']),
+                        ref_num=sel_ref_num, planes=planes, parameter_set_num=pset,
+                        priors=None if use_canvas else priors, rotation_range=float(rot_range), **over)
+            except Exception as exc:
+                st.error(f'Automatic match failed: {exc}')
+            if res is not None:
+                st.session_state['ir_auto'] = dict(scope=align_scope, res=res)
+                _push_params(res['rotation'], res['scale'], res['transpose'], res['ratio'], *res['origin'])
+                st.rerun()
+
+        auto = st.session_state.get('ir_auto')
+        if auto and auto['scope'] == align_scope:
+            res = auto['res']
+            msg = (f"rotation {res['rotation']:.2f}°, scale {res['scale']:.4f}, origin "
+                   f"({res['origin'][0]:.1f}, {res['origin'][1]:.1f}) · NCC {res['ncc']:.3f}, margin "
+                   f"{res['margin']:.3f} over the next peak, planes {res['planes_agree']}, "
+                   f"{res['seconds']:.0f} s")
+            if res['confident']:
+                st.success('Confident match (on the canvas, not saved): ' + msg)
+            else:
+                why = []
+                if res['margin'] < MARGIN_CONFIDENT:
+                    why.append(f'margin < {MARGIN_CONFIDENT}')
+                if res['plane_origins'] and res['planes_agree'].split(' of ')[0] != str(len(res['plane_origins'])):
+                    why.append('planes disagree')
+                if res.get('in_bounds') is False:
+                    why.append("rotation/scale outside the mouse's other fields")
+                if res.get('note'):
+                    why.append(res['note'])
+                st.warning('Weak match, check the vessels by eye (' + '; '.join(why) + '): ' + msg)
+            if len(res['candidates']) > 1:
+                cand = pd.DataFrame(res['candidates'], columns=['ncc', 'rotation', 'scale', 'origin_x', 'origin_y'])
+                st.caption('Distinct candidates from the coarse grid (alternatives when the match is weak):')
+                st.dataframe(cand.round(3))
+                ci = st.selectbox('Candidate', list(cand.index), key='ir_auto_cand')
+                if st.button('Put this candidate on the canvas', key='ir_auto_cand_btn'):
+                    c = cand.loc[ci]
+                    _push_params(c.rotation, c.scale, res['transpose'], res['ratio'], c.origin_x, c.origin_y)
+                    st.rerun()
+
     # FOV offset — rows/cols dropped at the edge of the 2P segmentation output
     with st.expander('FOV offset (optional)'):
         st.caption('Row and column offset if the segmentation output is cropped relative to the raw 2P image.')
