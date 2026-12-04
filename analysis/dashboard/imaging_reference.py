@@ -188,7 +188,8 @@ def _imaging_reference_tab(schema, WfieldParameters, WfieldStack):
         try:
             from labdata.schema import TwoPhoton
             return list((TwoPhoton & dict(subject_name=subject_name)).fetch(
-                'session_name', 'dataset_name', 'n_planes', 'n_channels', as_dict=True))
+                'session_name', 'dataset_name', 'n_planes', 'n_channels', 'magnification',
+                as_dict=True))
         except Exception:
             return []
 
@@ -419,8 +420,12 @@ def _imaging_reference_tab(schema, WfieldParameters, WfieldStack):
                 return
 
         fit_img = st.session_state[cs_img_key]
-        st.caption(f'CellSegmentation projection: plane={sel_plane}, proj={sel_proj}, '
-                   f'shape={fit_img.shape[0]} rows × {fit_img.shape[1]} cols')
+        mag = tp_row.get('magnification')
+        mag = 'n/a' if mag is None or not np.isfinite(mag) else f'{mag:g}'
+        st.markdown(f'<span style="color:black; font-size:0.875rem">CellSegmentation projection: '
+                    f'plane={sel_plane}, proj={sel_proj}, '
+                    f'shape={fit_img.shape[0]} rows × {fit_img.shape[1]} cols, '
+                    f'magnification={mag}</span>', unsafe_allow_html=True)
 
     ref_img_full = get_stored_ref_image(subject_name, sel_ref_num)
     if ref_img_full is None:
