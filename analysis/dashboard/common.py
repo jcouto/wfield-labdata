@@ -5,6 +5,7 @@ import pandas as pd
 
 _ANALYSED_COLOR = '#d4f5d4'  # light green for sessions with completed WfieldStack
 _ATLAS_COLOR = '#8fd68f'     # darker green: also has a WidefieldAtlasTransform
+_UNALIGNED_COLOR = '#f8d7da'  # light red: TwoPhoton dataset with no alignment to the reference
 
 
 def _normalize_image(img):

@@ -3,8 +3,37 @@ import pandas as pd
 import streamlit as st
 
 from . import image_canvas
-from .common import (_normalize_image, _to_base64, _altair_image,
+from .common import (_normalize_image, _to_base64, _altair_image, _plural, _UNALIGNED_COLOR,
                      _tab_cache_factory, _refresh_button, _save_button)
+
+
+def _alignment_status(tp_sessions, alignments, ref_num):
+    """One row per TwoPhoton dataset with its alignment to reference ``ref_num``
+    (``aligned`` False and empty parameters when it has none)."""
+    df = pd.DataFrame(tp_sessions)[['session_name', 'dataset_name', 'n_planes', 'n_channels',
+                                    'magnification']]
+    if alignments.empty:
+        df['aligned'] = False
+    else:
+        a = alignments[alignments['ref_num'] == ref_num].drop(columns='ref_num')
+        df = df.merge(a, on=['session_name', 'dataset_name'], how='left', indicator='_m')
+        df['aligned'] = df.pop('_m') == 'both'
+    df.insert(2, 'aligned', df.pop('aligned'))
+    return df.sort_values(['session_name', 'dataset_name']).reset_index(drop=True)
+
+
+_STATUS_FORMAT = {'magnification': '{:g}', 'rotation': '{:.2f}', 'scale': '{:.4f}',
+                  'ratio': '{:.3f}', 'origin_x': '{:.1f}', 'origin_y': '{:.1f}',
+                  'fov_row': '{:.0f}', 'fov_col': '{:.0f}'}
+
+
+def _style_status(df):
+    """Shade the datasets without an alignment (``aligned`` False)."""
+    fmt = {k: v for k, v in _STATUS_FORMAT.items() if k in df.columns}
+    return (df.style
+            .apply(lambda r: ['' if r['aligned'] else f'background-color: {_UNALIGNED_COLOR}']
+                   * len(r), axis=1)
+            .format(fmt, na_rep=''))
 
 
 @st.fragment
@@ -194,11 +223,10 @@ def _imaging_reference_tab(schema, WfieldParameters, WfieldStack):
             return []
 
     alignments = get_2p_alignments(subject_name)
-    if not alignments.empty:
-        st.dataframe(alignments, hide_index=True)
-
     tp_sessions = get_tp_sessions(subject_name)
     if not tp_sessions:
+        if not alignments.empty:
+            st.dataframe(alignments, hide_index=True)
         st.info('No TwoPhoton datasets found for this subject.')
         return
 
@@ -212,9 +240,25 @@ def _imaging_reference_tab(schema, WfieldParameters, WfieldStack):
                                      key='ir_ref_sel')
     sel_ref_num = ref_opts[sel_ref_lbl]
 
-    tp_labels = [f"{r['session_name']} / {r['dataset_name']}" for r in tp_sessions]
+    status = _alignment_status(tp_sessions, alignments, sel_ref_num)
+    is_aligned = dict(zip(zip(status['session_name'], status['dataset_name']), status['aligned']))
+    tp_keys = [(r['session_name'], r['dataset_name']) for r in tp_sessions]
+    tp_labels = [f'{s} / {d}' + ('' if is_aligned[(s, d)] else '  🔴 not aligned')
+                 for s, d in tp_keys]
+    # The label of a dataset changes when it gets (or, on another reference, lacks) an
+    # alignment: keep the selected dataset rather than falling back to the first one.
+    prev_key = st.session_state.get('ir_tp_key')
+    if st.session_state.get('ir_tp_sel') not in (None, *tp_labels) and prev_key in tp_keys:
+        st.session_state['ir_tp_sel'] = tp_labels[tp_keys.index(prev_key)]
     sel_tp_lbl = col_tp.selectbox('TwoPhoton dataset', tp_labels, key='ir_tp_sel')
     tp_row = tp_sessions[tp_labels.index(sel_tp_lbl)]
+    st.session_state['ir_tp_key'] = (tp_row['session_name'], tp_row['dataset_name'])
+
+    n_aligned = int(status['aligned'].sum())
+    st.caption(f'{n_aligned} of {_plural(len(status), "TwoPhoton dataset")} aligned to ref '
+               f'{sel_ref_num}' + ('.' if n_aligned == len(status)
+                                   else '; red rows have no alignment to it yet.'))
+    st.dataframe(_style_status(status), hide_index=True)
 
     @cache
     def get_dataset_files(subject_name, session_name):
@@ -647,3 +691,96 @@ def _imaging_reference_tab(schema, WfieldParameters, WfieldStack):
 
     _save_button('Save TwoPhotonReferenceAlignment', TwoPhotonReferenceAlignment,
                  alignment_row, 'ir_2p_save', saved)
+
+    # Copy the alignment on the canvas to several other datasets (same reference),
+    # e.g. the other recordings of one field. Rows are picked in the browser (the
+    # table is in a form) and written when the button is pressed.
+    targets = status[~((status['session_name'] == tp_row['session_name'])
+                       & (status['dataset_name'] == tp_row['dataset_name']))].reset_index(drop=True)
+    if targets.empty:
+        return
+
+    def copy_alignment(keys, delete_computed):
+        """Write the canvas alignment to each (session, dataset) in ``keys``; the
+        ones whose old alignment has computed rows wait for confirmation."""
+        from ..utils import replace_row, DependentRowsError
+        base = alignment_row()
+        done, pending, notes, n_deleted = [], [], [], 0
+        for s, d in keys:
+            try:
+                deleted = replace_row(TwoPhotonReferenceAlignment,
+                                      dict(base, session_name=s, dataset_name=d),
+                                      delete_computed=delete_computed)
+                done.append(f'{s}/{d}')
+                n_deleted += sum(x['n'] for x in deleted)
+            except DependentRowsError as err:
+                if err.manual:
+                    notes.append(('error', f'Not copied to {s}/{d}: {err.describe()} (rows '
+                                           'entered by hand are not deleted from here).'))
+                else:
+                    pending.append(((s, d), err))
+            except Exception as exc:
+                notes.append(('error', f'Not copied to {s}/{d}: {exc}'))
+        if done:
+            notes.insert(0, ('success', f'Copied the alignment to {_plural(len(done), "dataset")} '
+                                        f'(ref {sel_ref_num}): ' + ', '.join(done) + '.'))
+        if n_deleted:
+            notes.append(('info', f'Deleted {_plural(n_deleted, "row")} computed from the old '
+                                  'alignments. Populate them again to recompute them '
+                                  '(CellSegmentationAtlas: **Populate** in the Cell Atlas tab).'))
+        st.session_state['ir_copy_notes'] = dict(scope=align_scope, items=notes)
+        st.session_state['ir_copy_pending'] = (
+            dict(scope=align_scope, items=pending) if pending else None)
+        if done:
+            get_2p_alignments.clear()
+            get_saved_alignment.clear()
+            st.session_state['ir_copy_rev'] = st.session_state.get('ir_copy_rev', 0) + 1
+        st.rerun()
+
+    with st.expander('Copy this alignment to other datasets',
+                     expanded=bool(st.session_state.get('ir_copy_pending'))):
+        mag = tp_row.get('magnification')
+        mag = 'n/a' if mag is None or not np.isfinite(mag) else f'{mag:g}'
+        st.caption(f'Select the datasets (click the left edge of a row; shift-click for a range) '
+                   f'and copy the alignment on the canvas, saved or not (rotation, scale, '
+                   f'transpose, ratio, origin and FOV offset), to them as their ref {sel_ref_num} '
+                   f'alignment. Their own alignments are replaced. Red rows have none yet; check '
+                   f'that the magnification matches this dataset ({mag}).')
+        with st.form('ir_copy_form', border=False):
+            ev = st.dataframe(_style_status(targets), hide_index=True, on_select='rerun',
+                              selection_mode='multi-row',
+                              key=f"ir_copy_tbl_{st.session_state.get('ir_copy_rev', 0)}")
+            go = st.form_submit_button('Copy to the selected datasets', type='primary')
+        if go:
+            st.session_state.pop('ir_copy_pending', None)
+            picked = [i for i in (ev.selection or {}).get('rows', []) if i < len(targets)]
+            if not picked:
+                st.session_state['ir_copy_notes'] = dict(
+                    scope=align_scope, items=[('warning', 'Select one or more rows first.')])
+            else:
+                copy_alignment([(targets.at[i, 'session_name'], targets.at[i, 'dataset_name'])
+                                for i in picked], delete_computed=False)
+
+        notes = st.session_state.get('ir_copy_notes')
+        if notes and notes['scope'] == align_scope:      # not after a change of dataset
+            for level, msg in notes['items']:
+                getattr(st, level)(msg)
+
+        pend = st.session_state.get('ir_copy_pending')
+        if pend and pend['scope'] != align_scope:      # reference or dataset changed since
+            st.session_state.pop('ir_copy_pending', None)
+            pend = None
+        if pend:
+            n_rows = sum(err.n_computed for _, err in pend['items'])
+            lines = '\n'.join(f'- {s}/{d}: {err.describe()}' for (s, d), err in pend['items'])
+            with st.container(border=True):
+                st.warning(f'These datasets already have an alignment, and rows were computed '
+                           f'from it:\n\n{lines}\n\nCopying deletes those rows (they would be out '
+                           f'of date); populate them again afterwards.')
+                buttons = st.container(horizontal=True)
+                if buttons.button(f'Delete {_plural(n_rows, "computed row")} and copy',
+                                  type='primary', key='ir_copy_confirm'):
+                    copy_alignment([k for k, _ in pend['items']], delete_computed=True)
+                if buttons.button('Cancel', key='ir_copy_cancel'):
+                    st.session_state.pop('ir_copy_pending', None)
+                    st.rerun()
